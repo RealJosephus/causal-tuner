@@ -311,6 +311,11 @@
     "type": "int",
     "help": "Flattened token rows per projection tile; 0 uses an untiled base GEMM with bounded low-rank workspaces."
   },
+  "qat": {
+    "default": false,
+    "type": "bool",
+    "help": "Randomly add LoRA updates that simulate quantized merged weights, activations and KV caches."
+  },
   "quantization": {
     "default": "none",
     "type": "str",

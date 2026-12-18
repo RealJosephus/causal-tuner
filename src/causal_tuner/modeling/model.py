@@ -1,6 +1,7 @@
 """Pre-normalized decoder with independent standard HF projection keys."""
 
 from dataclasses import dataclass
+from functools import partial
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -73,28 +74,32 @@ class Attention(nn.Module):
         kwargs = dict(rank=runtime.rank, base_dtype=runtime.base_dtype, train_dtype=runtime.train_dtype,
                       compute_dtype=runtime.compute_dtype, device=device)
         h, d = config.hidden_size, config.kv_size
-        self.q_proj = Projection(h, h, bias=True, **kwargs)
-        self.k_proj = Projection(h, d, bias=True, **kwargs)
-        self.v_proj = Projection(h, d, bias=True, **kwargs)
-        self.o_proj = Projection(h, h, **kwargs)
+        self.q_proj = Projection(h, h, bias=True, role="q_proj", **kwargs)
+        self.k_proj = Projection(h, d, bias=True, role="k_proj", **kwargs)
+        self.v_proj = Projection(h, d, bias=True, role="v_proj", **kwargs)
+        self.o_proj = Projection(h, h, role="o_proj", **kwargs)
 
-    def forward(self, x, cosine, sine, segments, spans, attention_end, layout=None, *, residual=None):
+    def forward(self, x, cosine, sine, segments, spans, attention_end, layout=None, *, residual=None, qat=None):
         b, s, _ = x.shape
         c, r = self.config, self.runtime
         q_shape = (b, s, c.num_attention_heads, c.head_dim)
         kv_shape = (b, s, c.num_key_value_heads, c.head_dim)
-        def project(module):
-            return tiled(module, x, r.projection_tile, module.parameters())
+        def project(module, inputs):
+            fn = module if qat is None else partial(module, qat=qat)
+            return tiled(fn, inputs, r.projection_tile, module.parameters())
         from ..kernels.linear import can_fuse, project_group
-        if all(can_fuse(module, x) for module in (self.q_proj, self.k_proj, self.v_proj)):
+        if qat is None and all(can_fuse(module, x) for module in (self.q_proj, self.k_proj, self.v_proj)):
             q, k, v = project_group((self.q_proj, self.k_proj, self.v_proj), x, r.projection_tile,
                                     rotary=(cosine, sine, c.head_dim))
             q, k = q.reshape(q_shape), k.reshape(kv_shape)
         else:
-            q, k, v = (project(module) for module in (self.q_proj, self.k_proj, self.v_proj))
+            q, k, v = (project(module, x) for module in (self.q_proj, self.k_proj, self.v_proj))
             q = rotate(q.reshape(q_shape), cosine, sine)
             k = rotate(k.reshape(kv_shape), cosine, sine)
         v = v.reshape(kv_shape)
+        if qat is not None and qat.kv != "none":
+            from .qat import cache_read
+            k, v = cache_read(k, qat.kv), cache_read(v, qat.kv)
         if r.attention == "vanilla":
             y = dense_reference(q, k, v, segments, attention_end)
         else:
@@ -104,9 +109,9 @@ class Attention(nn.Module):
                     raise MemoryError("Dense attention workspace exceeds the remaining GPU budget; choose an explicit memory configuration")
             y = flash_dense(q, k, v, spans, attention_end, layout=layout)
         y = y.reshape(b, s, -1)
-        if can_fuse(self.o_proj, y):
+        if qat is None and can_fuse(self.o_proj, y):
             return project_group((self.o_proj,), y, r.projection_tile, residual=residual)[0]
-        output = tiled(self.o_proj, y, r.projection_tile, self.o_proj.parameters())
+        output = project(self.o_proj, y)
         return output if residual is None else output+residual
 
 
@@ -118,26 +123,30 @@ class MLP(nn.Module):
         kwargs = dict(rank=runtime.rank, base_dtype=runtime.base_dtype, train_dtype=runtime.train_dtype,
                       compute_dtype=runtime.compute_dtype, device=device)
         h, i = config.hidden_size, config.intermediate_size
-        self.gate_proj, self.up_proj = Projection(h, i, **kwargs), Projection(h, i, **kwargs)
-        self.down_proj = Projection(i, h, **kwargs)
+        self.gate_proj = Projection(h, i, role="gate_proj", **kwargs)
+        self.up_proj = Projection(h, i, role="up_proj", **kwargs)
+        self.down_proj = Projection(i, h, role="down_proj", **kwargs)
 
     def cache_bytes(self, rows):
         size = torch.empty((), dtype=self.gate_proj.compute_dtype).element_size()
         return rows*size*sum(projection.lora_B.shape[0]+projection.rank
                              for projection in (self.gate_proj, self.up_proj))
 
-    def untiled(self, x):
+    def untiled(self, x, *, qat=None):
         if x.is_cuda:
             from ..kernels.mlp_cuda import silu_multiply
-            return self.down_proj(silu_multiply(self.gate_proj(x), self.up_proj(x)))
-        return self.down_proj(F.silu(self.gate_proj(x))*self.up_proj(x))
+            product = silu_multiply(self.gate_proj(x, qat=qat), self.up_proj(x, qat=qat))
+        else:
+            product = F.silu(self.gate_proj(x, qat=qat)) * self.up_proj(x, qat=qat)
+        return self.down_proj(product, qat=qat)
 
-    def forward(self, x, *, residual=None, tile=None, cache=None):
+    def forward(self, x, *, residual=None, tile=None, cache=None, qat=None):
         from ..kernels.linear import can_fuse
-        if all(can_fuse(module, x) for module in (self.gate_proj, self.up_proj, self.down_proj)):
+        if qat is None and all(can_fuse(module, x) for module in (self.gate_proj, self.up_proj, self.down_proj)):
             from ..kernels.mlp_cuda import tiled_lora_mlp
             return tiled_lora_mlp(self, x, residual, tile=tile, cache=cache)
-        output = tiled(self.untiled, x, (self.tile if tile is None else tile) or 0, self.parameters())
+        fn = self.untiled if qat is None else partial(self.untiled, qat=qat)
+        output = tiled(fn, x, (self.tile if tile is None else tile) or 0, self.parameters())
         return output if residual is None else output+residual
 
 
@@ -149,13 +158,13 @@ class Layer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps, runtime.base_dtype, device)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps, runtime.base_dtype, device)
 
-    def forward(self, x, *args, mlp_tile=None, mlp_cache=None):
+    def forward(self, x, *args, mlp_tile=None, mlp_cache=None, qat=None):
         from ..kernels.linear import can_fuse
-        shared_qkv = all(can_fuse(module, x) for module in (self.self_attn.q_proj, self.self_attn.k_proj, self.self_attn.v_proj))
-        x = self.self_attn(self.input_layernorm(x, reuse_grad=shared_qkv), *args, residual=x)
-        fused_mlp = all(can_fuse(module, x) for module in (self.mlp.gate_proj, self.mlp.up_proj, self.mlp.down_proj))
+        shared_qkv = qat is None and all(can_fuse(module, x) for module in (self.self_attn.q_proj, self.self_attn.k_proj, self.self_attn.v_proj))
+        x = self.self_attn(self.input_layernorm(x, reuse_grad=shared_qkv), *args, residual=x, qat=qat)
+        fused_mlp = qat is None and all(can_fuse(module, x) for module in (self.mlp.gate_proj, self.mlp.up_proj, self.mlp.down_proj))
         return self.mlp(self.post_attention_layernorm(x, reuse_grad=fused_mlp), residual=x,
-                        tile=mlp_tile, cache=mlp_cache)
+                        tile=mlp_tile, cache=mlp_cache, qat=qat)
 
 
 class Decoder(nn.Module):
@@ -194,7 +203,7 @@ class CausalLM(nn.Module):
             if trainable:
                 param.data = param.data.to(runtime.train_dtype)
 
-    def forward(self, batch):
+    def forward(self, batch, *, qat=None):
         r = self.runtime
         if batch["input_ids"].is_cuda and r.compute_dtype == torch.bfloat16 and r.train_dtype == torch.float32:
             # Configure before forward: changing GEMM precision in backward
@@ -221,13 +230,15 @@ class CausalLM(nn.Module):
         policy = execution_policy(self.config, r, batch["input_ids"].numel(),
                                   max((end-start for _, start, end in spans), default=0),
                                   cuda=batch["input_ids"].is_cuda, offload=self.offload is not None,
-                                  quantized=self.model.layers[0].mlp.gate_proj.quantized is not None,
+                                  quantized=qat is not None or self.model.layers[0].mlp.gate_proj.quantized is not None,
                                   grouped_attention="attention_end" in batch, available_bytes=available)
         checkpoint_enabled = policy.checkpoint and self.training and torch.is_grad_enabled()
         group_size, inner_checkpoint = r.group_size, r.inner_checkpoint
         cosine, sine = rotary_values(positions, self.config, r.compute_dtype)
         x = self.model.embed_tokens(batch["input_ids"]).to(r.compute_dtype)
-        remaining = policy.mlp_cache_bytes if x.is_cuda and torch.is_grad_enabled() else 0
+        if qat is not None:
+            x = x.detach()
+        remaining = policy.mlp_cache_bytes if qat is None and x.is_cuda and torch.is_grad_enabled() else 0
         mlp_cached = [False]*len(self.model.layers)
         retained_mlp_bytes = 0
         for index in reversed(range(len(self.model.layers))):
@@ -253,8 +264,9 @@ class CausalLM(nn.Module):
                                    attention_cache_layers=attention_layers,
                                    attention_cache_bytes=attention_layers*attention_cost)
         def apply_layer(index, value):
+            layer_qat = qat.for_layer(index, len(self.model.layers)) if qat is not None else None
             fn = lambda z: self.model.layers[index](z, cosine, sine, segments, spans, end, layout,
-                                                   mlp_tile=policy.mlp_tile, mlp_cache=mlp_cached[index])
+                                                   mlp_tile=policy.mlp_tile, mlp_cache=mlp_cached[index], qat=layer_qat)
             if checkpoint_enabled and (group_size == 1 or inner_checkpoint):
                 # Nested inner checkpoints must remain under the outer
                 # checkpoint hooks; replacing those hooks would retain every

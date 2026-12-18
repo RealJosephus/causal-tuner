@@ -8,9 +8,10 @@ from torch.nn import functional as F
 
 class Projection(nn.Module):
     def __init__(self, inputs, outputs, *, bias=False, rank=0, base_dtype=torch.bfloat16,
-                 train_dtype=torch.float32, compute_dtype=torch.bfloat16, device=None):
+                 train_dtype=torch.float32, compute_dtype=torch.bfloat16, device=None, role=None):
         super().__init__()
-        self.compute_dtype, self.rank = compute_dtype, rank
+        self.base_dtype, self.compute_dtype, self.rank = base_dtype, compute_dtype, rank
+        self.role = role
         self.weight = nn.Parameter(torch.empty(outputs, inputs, dtype=base_dtype, device=device),
                                    requires_grad=not rank)
         self.bias = nn.Parameter(torch.zeros(outputs, dtype=base_dtype, device=device),
@@ -22,7 +23,10 @@ class Projection(nn.Module):
             nn.init.uniform_(self.lora_A, -math.sqrt(6/inputs), math.sqrt(6/inputs))
         nn.init.normal_(self.weight, std=0.02)
 
-    def forward(self, x):
+    def forward(self, x, *, qat=None):
+        if qat is not None:
+            from .qat import merged_linear
+            return merged_linear(self, x, qat)
         from ..kernels.linear import can_fuse, project_group
         if can_fuse(self, x):
             return project_group((self,), x)[0]

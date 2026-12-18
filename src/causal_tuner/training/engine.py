@@ -1,10 +1,14 @@
 """Weighted gradient accumulation and deterministic optimizer scheduling."""
 
 import math
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import torch
 from ..data.segments import prediction_targets, canonical_segments, runs
 from ..kernels.loss import active_rows, projection_loss
 from ..data.microbatch import repack_batches
+from ..modeling.qat import sample_profile
 
 
 def make_optimizer(model, args):
@@ -35,11 +39,49 @@ def learning_rate(args, step, total, warmup=None, decay_fraction=None):
 
 
 class Trainer:
-    def __init__(self, model, optimizer, args, *, device):
+    def __init__(self, model, optimizer, args, *, device, round_key=""):
         self.model, self.optimizer, self.args, self.device = model, optimizer, args, device
+        self.round_key = round_key
 
     def update(self, batches, *, step, total_steps, schedule=None):
         lr = learning_rate(self.args, *(schedule or (step, total_steps)))
+        profile = sample_profile(self.args.seed, self.round_key, step) if self.args.qat else None
+        if profile is None:
+            return self._optimizer_update(batches, lr)
+
+        # Replay exactly the same post-MaskGIT logical update, including
+        # accumulation and supervision weights. Read the training stream once.
+        from ..data.pipeline import footprint
+        with ExitStack() as resources:
+            directory = None
+            saved = []
+            remaining = self.args.data_buffer_budget_mib * 1024**2 // 4
+            def record():
+                nonlocal remaining, directory
+                for batch in batches:
+                    size = footprint(batch)
+                    if size <= remaining:
+                        saved.append(batch)
+                        remaining -= size
+                    else:
+                        if directory is None:
+                            directory = Path(resources.enter_context(TemporaryDirectory(prefix="causal-tuner-qat-")))
+                        path = directory / f"{len(saved)}.pt"
+                        torch.save(batch, path)
+                        saved.append(path)
+                    yield batch
+
+            metrics = self._optimizer_update(record(), lr)
+            replay = (torch.load(b, map_location="cpu", weights_only=True) if isinstance(b, Path) else b
+                      for b in saved)
+            extra = self._optimizer_update(replay, lr, qat=profile)
+        metrics["qat"] = dict(weight=profile.weight, activation=profile.activation, kv=profile.kv,
+                              loss=extra["loss"], grad_norm=extra["grad_norm"])
+        if profile.weight == "q4_k":
+            metrics["qat"]["layout"] = "mixed" if profile.layout_seed is not None else "q4_k_m"
+        return metrics
+
+    def _optimizer_update(self, batches, lr, *, qat=None):
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         total_loss = torch.zeros((), device=self.device, dtype=torch.float32)
@@ -69,9 +111,10 @@ class Trainer:
             rows = active_rows(weights, self.device)
             targets, weights = targets.to(self.device), weights.to(self.device)
             batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
-            hidden = self.model(batch)
+            hidden = self.model(batch) if qat is None else self.model(batch, qat=qat)
             execution.append(dict(self.model.last_execution))
-            loss = projection_loss(hidden, self.model.lm_head.weight, targets, weights,
+            head = self.model.lm_head.weight
+            loss = projection_loss(hidden, head if qat is None else head.detach(), targets, weights,
                                    token_budget=self.args.loss_token_budget,
                                    compute_dtype=self.model.runtime.compute_dtype,
                                    implementation=self.args.loss_implementation,
@@ -91,6 +134,9 @@ class Trainer:
         denominator = total_weight.clamp_min(1.0)
         # The optimizer already owns the fixed trainable set, including restored state.
         parameters = [p for group in self.optimizer.param_groups for p in group["params"]]
+        if qat is not None:
+            tables = {self.model.lm_head.weight, self.model.model.embed_tokens.weight}
+            parameters = [p for p in parameters if p not in tables]
         for param in parameters:
             if param.grad is None:
                 raise RuntimeError("A trainable parameter has no gradient; the graph is disconnected")

@@ -152,6 +152,8 @@ def validate(a, *, prepare=False):
         raise ValueError("cut requires a frozen lm_head; use fused for head training")
     if a.quantization == "nf4" and not a.lora:
         raise ValueError("NF4 requires frozen-base LoRA")
+    if a.qat and not a.lora:
+        raise ValueError("QAT requires LoRA")
     if a.checkpoint_host_budget_gib > a.host_memory_budget_gib or a.pinned_memory_budget_gib > a.host_memory_budget_gib:
         raise ValueError("Checkpoint and pinned budgets are part of the total host budget")
     return a

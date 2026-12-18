@@ -70,6 +70,31 @@ def verify_export(directory, kind, model, tiny_config):
     assert (directory/"tokenizer.json").is_file()
 
 
+def test_qat_checkpoint_both_exports_and_standalone_merge(saved_run, tmp_path, args, tiny_config, monkeypatch):
+    from causal_tuner import merge
+    from causal_tuner.modeling.qat import QATProfile
+    model, optimizer, options = saved_run
+    args.qat = options["signature"]["arguments"]["qat"] = True
+    monkeypatch.setattr("causal_tuner.training.engine.sample_profile",
+                        lambda *unused: QATProfile("nvfp4", "nvfp4", "q4_0"))
+    metrics = Trainer(model, optimizer, args, device="cpu").update([batch([[2, 3, 4]])], step=1, total_steps=3)
+    assert "qat" in metrics
+    options["step"] = options["scheduler"]["step"] = 2
+    options["cursor"].update(batch=2, micro_step=2, source_examples=2, qat_updates=1)
+    checkpoint = save_checkpoint(tmp_path/"training", model, optimizer, **options)
+    for kind in ("adapter", "model"):
+        dest = tmp_path/kind
+        run(parser().parse_args(["--checkpoint", str(checkpoint), "--format", kind, "--output-dir", str(dest)]))
+        verify_export(dest, kind, model, tiny_config)
+    merged = merge.run(merge.parser().parse_args(["--adapter", str(tmp_path/"adapter"),
+                                                  "--output-dir", str(tmp_path/"standalone")]))
+    expected = load_file(tmp_path/"model"/"model.safetensors")
+    actual = load_file(merged/"model.safetensors")
+    assert actual.keys() == expected.keys()
+    for name in expected:
+        torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("kind", ["adapter", "model"])
 def test_local_incomplete_export_then_exact_continuation(saved_run, tmp_path, args, tiny_config, monkeypatch, kind):
     from causal_tuner.training import engine, tracking

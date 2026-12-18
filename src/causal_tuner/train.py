@@ -142,7 +142,8 @@ def run(args):
         model.offload = ActivationOffload(args.host_memory_budget_gib*GIB, args.checkpoint_host_budget_gib*GIB,
                                           args.pinned_memory_budget_gib*GIB, gpu_budget=budget)
     optimizer = make_optimizer(model, args)
-    trainer = Trainer(model, optimizer, args, device=device)
+    round_key = json.dumps(signature["base"]["weights"], sort_keys=True) if args.qat else ""
+    trainer = Trainer(model, optimizer, args, device=device, round_key=round_key)
     step, cursor = 0, {"epoch": 0, "batch": 0, "micro_step": 0, "source_examples": 0}
     if checkpoint:
         if remote:
@@ -208,6 +209,9 @@ def run(args):
                     torch.cuda.reset_peak_memory_stats()
                 schedule = streaming_schedule(args, plan, cursor, step) if total_steps is None else None
                 metrics = trainer.update(update_batches(), step=step, total_steps=total_steps, schedule=schedule)
+                if args.qat:
+                    cursor["qat_updates"] = cursor.get("qat_updates", 0) + int("qat" in metrics)
+                    metrics["qat_updates"] = cursor["qat_updates"]
                 cursor["batch"] += group_count
                 cursor["micro_step"] += group_count
                 cursor["source_examples"] += source_count

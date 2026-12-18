@@ -54,6 +54,17 @@ The default configuration uses rank-256 LoRA on the seven decoder projections, B
 
 `--lora-train-embed` and `--lora-train-lm-head` independently enable embedding and output-table training. `--quantization nf4` applies only to frozen decoder projections. `--param-dtype` controls frozen base storage. `--precision-recipe reference_bf16` changes trainable weights, gradients, and optimizer state to BF16. Full-parameter AdamW training is also available, subject to persistent-state memory checks.
 
+`--qat` enables occasional quantization-aware LoRA updates. After each ordinary optimizer update there is a 5% chance of one additional update at the same learning rate. It reuses the same accumulated batches, token weights and MaskGIT masks. The seed, base-weight identity and ordinary update number determine the draw, including after a resume. Step limits, learning-rate schedules, checkpoints and the data cursor count ordinary updates. Logs include the cumulative `qat_updates` count. When a logged update includes QAT, its `qat` entry records the formats, loss and gradient norm.
+
+Each extra update simulates rounding on the seven merged decoder projections (`base + B @ A`) and trains their LoRA parameters. The two weight tiers are equally likely.
+
+- The 4-bit tier samples GGUF-style K-block weights with floating-point or 8-bit inputs, or NVFP4 weights and inputs. For GGUF-style steps, the Q4_K_M-style layout and the random mixed layout are equally likely. The mixed layout samples Q6_K or Q8_0 for some projections and uses Q4_K for the rest. Both layouts favor higher precision for V and FFN down projections.
+- The 8-bit tier samples Q8_0 weights with floating-point or Q8_0 inputs, or row-wise INT8 or E4M3 FP8 weights with per-token inputs of the same format.
+
+K after RoPE and V use the same cache precision. Each extra update draws it independently of the weight and input profile, with 80% probability for the original compute precision, 10% for Q8_0 and 10% for Q4_0. The input embedding and output head use floating-point computation. Their training flags apply to ordinary updates.
+
+These simulations use range-based fitting for K-block scales. A specific GGUF export can use a different calibration matrix and tensor allocation. NVFP4 uses 16-value E2M1 blocks, E4M3 block scales, a tensor-wide weight scale and a fixed unit input tensor scale. Matrix multiplication runs at the configured compute precision. The usual adapter and merged-model export commands use the learned floating-point parameters.
+
 Gradient accumulation sums weighted negative log-likelihood and gradients across an optimizer update, then divides once by `max(total_effective_weight, 1)`. AdamW applies weight decay to matrices. Padding-token lookup suppresses the configured padding row's gradient.
 
 Warmup starts at zero and counts completed optimizer updates. It must fit within a known update horizon; a one-update run skips warmup. `--learning-rate-end` is the absolute final learning rate for a decay schedule.

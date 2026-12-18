@@ -43,6 +43,34 @@ def test_runner_without_explicit_gpu_budget(tmp_path, args, runner_assets, capsy
     assert (tmp_path/"automatic-budget"/"adapter-00000001"/"adapter_model.safetensors").exists()
 
 
+def test_runner_qat_resume_preserves_cursor_and_optimizer(tmp_path, args, runner_assets):
+    from causal_tuner.checkpointing.huggingface import base_identity
+    from causal_tuner.modeling.qat import sample_profile
+    key = json.dumps(base_identity(runner_assets)["weights"], sort_keys=True)
+    args.seed = next(i for i in range(10000)
+                     if sample_profile(i, key, 0) is not None and sample_profile(i, key, 1) is None)
+    args.qat = args.save_optimizer_state = True
+    args.max_steps, args.stop_after_updates = 2, 1
+    args.total_batch_size, args.gradient_accumulation_steps = 1, 2
+    args.output_dir = str(tmp_path/"resume")
+    run(args)
+    first = json.loads((tmp_path/"resume"/"checkpoint-00000001"/"manifest.json").read_text())
+    assert first["cursor"]["qat_updates"] == 1 and first["cursor"]["micro_step"] == 2
+    assert first["signature"]["arguments"]["qat"]
+    args.stop_after_updates = None
+    run(args)
+    args.output_dir = str(tmp_path/"continuous")
+    run(args)
+    left, right = (tmp_path/path/"checkpoint-00000002" for path in ("resume", "continuous"))
+    cursor = json.loads((left/"manifest.json").read_text())["cursor"]
+    assert cursor == json.loads((right/"manifest.json").read_text())["cursor"]
+    assert cursor["qat_updates"] == 1 and cursor["micro_step"] == 4
+    with safe_open(left/"state.safetensors", framework="pt") as a, safe_open(right/"state.safetensors", framework="pt") as b:
+        assert a.keys() == b.keys()
+        for name in a.keys():
+            torch.testing.assert_close(a.get_tensor(name), b.get_tensor(name), rtol=0, atol=0)
+
+
 def test_runner_progress_is_independent_of_logging_interval(tmp_path, args, runner_assets, capsys):
     args.output_dir, args.max_steps = str(tmp_path/"progress"), 3
     args.logging_steps = 10
