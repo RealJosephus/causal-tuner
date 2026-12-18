@@ -16,7 +16,7 @@ def cuda_required():
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("tile", [0, 5])
-@pytest.mark.parametrize("head_dim,rotary_dim", [(8, 4), (128, 64)])
+@pytest.mark.parametrize("head_dim,rotary_dim", [(8, 4), (128, 64), (16, 12), (16, 16)])
 def test_projection_owned_rotary_preserves_shared_gradients(dtype, tile, head_dim, rotary_dim, monkeypatch):
     import causal_tuner.kernels.core_cuda as core
     from causal_tuner.kernels.linear import project_group
@@ -39,8 +39,8 @@ def test_projection_owned_rotary_preserves_shared_gradients(dtype, tile, head_di
     for a, e in zip(actual, expected):
         torch.testing.assert_close(a, e, **tolerance)
     for a, r in zip(actual[:2], raw[:2]):
-        torch.testing.assert_close(a.reshape(2, 7, -1, head_dim)[..., rotary_dim:],
-                                   r.reshape(2, 7, -1, head_dim)[..., rotary_dim:], rtol=0, atol=0)
+        torch.testing.assert_close(a.reshape(2, 7, -1, 2, head_dim//2)[..., rotary_dim//2:],
+                                   r.reshape(2, 7, -1, 2, head_dim//2)[..., rotary_dim//2:], rtol=0, atol=0)
     shared = torch.randn_like(actual[0])
     signals = (shared, shared[..., :head_dim], shared[..., :head_dim])
     saved_signal = shared.clone()
@@ -79,9 +79,10 @@ def test_owned_rotary_beyond_512k():
             source = raw[start:start+4096].reshape(-1, raw.shape[-1]//head_dim, head_dim)
             expected = source.clone()
             c, s = cosine[start:start+4096, None], sine[start:start+4096, None]
-            even, odd = source[..., :rotary_dim:2], source[..., 1:rotary_dim:2]
-            expected[..., :rotary_dim:2] = even*c-odd*s
-            expected[..., 1:rotary_dim:2] = odd*c+even*s
+            half, active = head_dim//2, rotary_dim//2
+            left, right = source[..., :active], source[..., half:half+active]
+            expected[..., :active] = left*c-right*s
+            expected[..., half:half+active] = right*c+left*s
             torch.testing.assert_close(actual[start:start+4096].reshape_as(expected), expected, rtol=0, atol=0)
 
 
@@ -279,10 +280,11 @@ def test_gradient_first_write_ignores_uninitialized_storage(dtype):
     torch.testing.assert_close(output, expected*2, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("vocab", [97, 4096, 4097, 185600])
+@pytest.mark.parametrize("vocab", [97, 4096, 4097, pytest.param(None, id="full-vocab")])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_fused_ce_target_boundaries_and_logit_ownership(vocab, dtype):
+def test_fused_ce_target_boundaries_and_logit_ownership(vocab, dtype, full_config):
     from causal_tuner.kernels.loss_cuda import weighted_ce
+    vocab = full_config.vocab_size if vocab is None else vocab
     logits = (torch.randn(5, vocab, device="cuda")*4).to(dtype)
     targets = torch.tensor([0, min(4095, vocab-1), min(4096, vocab-1), vocab//2, vocab-1], device="cuda")
     weights = torch.tensor([0, .125, 1, 2, .5], device="cuda")

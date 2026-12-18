@@ -77,10 +77,12 @@ def run(options):
     processor_revision = options.processor_revision or provenance.get("processor_revision") or args.processor_revision
     processor = (resolve_assets(processor_repo or base_repo, processor_revision, weights=False, **resolve_options)
                  if processor_repo or options.processor_revision or args.processor_revision else assets)
-    if provenance.get("tokenizer") and TrainingTokenizer(processor).signature != provenance["tokenizer"]:
+    tokenizer = TrainingTokenizer(processor)
+    if tokenizer.signature != provenance.get("tokenizer"):
         raise ValueError("Export tokenizer does not match the checkpoint")
     metadata = json.loads((assets/"config.json").read_text(encoding="utf-8"))
     config = ModelConfig.from_dict(metadata)
+    tokenizer.validate(config)
     runtime = runtime_from_args(args)
     model = CausalLM(config, runtime, device="meta")
     load_weights(model, assets, device=torch.device(options.device), quantization=args.quantization, host_budget=budget)
@@ -92,9 +94,10 @@ def run(options):
     else:
         restore_checkpoint(source, manifest, model, None, **restore_options)
     if kind == "adapter":
-        export_adapter(model, destination, base_identity=base_repo, host_budget=budget, tokenizer_directory=processor)
+        export_adapter(model, destination, base_identity=base_repo, host_budget=budget, tokenizer_directory=processor,
+                       base_directory=assets)
     else:
-        export_hf(model, destination, metadata, host_budget=budget, tokenizer_directory=processor)
+        export_hf(model, destination, metadata, host_budget=budget, tokenizer_directory=processor, base_directory=assets)
     return destination
 
 

@@ -51,6 +51,7 @@ def run(options):
     from safetensors import safe_open
     from .checkpointing.huggingface import resolve_assets, load_weights
     from .checkpointing.io import export_hf
+    from .data.tokenizer import TrainingTokenizer
     from .modeling.config import ModelConfig
     from .modeling.model import CausalLM, Runtime
     from .training.memory import GIB, check_host
@@ -77,15 +78,15 @@ def run(options):
     if any(destination.resolve().is_relative_to(source.resolve()) for source in (adapter, assets)):
         raise ValueError("Merge destination must be outside the source adapter and base model")
     metadata = json.loads((assets/"config.json").read_text(encoding="utf-8"))
-    dtype_name = options.dtype or metadata.get("torch_dtype") or metadata.get("dtype") or "bfloat16"
+    dtype_name = options.dtype or metadata.get("dtype") or "bfloat16"
     if dtype_name not in {"bfloat16", "float16", "float32"}:
         raise ValueError("Base dtype must be bfloat16, float16 or float32; override it with --dtype")
-    if "dtype" in metadata:
-        metadata["dtype"] = dtype_name
     dtype = getattr(torch, dtype_name)
     runtime = Runtime(rank=rank, base_dtype=dtype, compute_dtype=dtype, attention="vanilla",
                       train_embed="embed_tokens" in tables, train_head="lm_head" in tables)
     model = CausalLM(ModelConfig.from_dict(metadata), runtime, device="meta")
+    tokenizer = adapter if (adapter/"tokenizer.json").is_file() else assets
+    TrainingTokenizer(tokenizer).validate(model.config)
     expected = {"base_model.model."+name+(".weight" if name.endswith(("lora_A", "lora_B")) else ""): name
                 for name, param in model.named_parameters() if param.requires_grad}
     with safe_open(adapter/"adapter_model.safetensors", framework="pt", device="cpu") as handle:
@@ -109,8 +110,7 @@ def run(options):
                     param.mul_(scale)
                 del value
     model.eval().requires_grad_(False)
-    tokenizer = adapter if (adapter/"tokenizer.json").is_file() else assets
-    export_hf(model, destination, metadata, host_budget=budget, tokenizer_directory=tokenizer)
+    export_hf(model, destination, metadata, host_budget=budget, tokenizer_directory=tokenizer, base_directory=assets)
     return destination
 
 

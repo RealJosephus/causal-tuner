@@ -8,7 +8,7 @@ import tempfile
 import time
 import torch
 from .arguments import parse_args
-from .modeling.config import ModelConfig
+from .modeling.config import smoke_config
 from .modeling.model import CausalLM
 from .train import runtime_from_args
 from .training.engine import Trainer, make_optimizer
@@ -30,7 +30,7 @@ def main(argv=None):
                        "--dtype", "bfloat16" if options.bf16 else "float32", "--param-dtype", "float32",
                        "--lora-rank", "4", "--lora-train-lm-head", "--lora-train-embed", "--mlp-chunk-size", "3",
                        "--projection-chunk-size", "3", "--remat-group-size", "2", "--loss-token-budget", "2"])
-    model = CausalLM(ModelConfig.tiny(), runtime_from_args(args), device=options.device)
+    model = CausalLM(smoke_config(), runtime_from_args(args), device=options.device)
     baseline = copy.deepcopy(model)
     if options.offload:
         model.offload = ActivationOffload(72*GIB, 1024**2, 4096)

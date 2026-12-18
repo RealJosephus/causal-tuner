@@ -77,22 +77,22 @@ def test_trainable_rms_empty_input_has_zero_weight_gradient():
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("heads", [1, 32])
-def test_fused_partial_adjacent_rotary_large_positions(dtype, heads):
+def test_fused_split_half_rotary_large_positions(dtype, heads, full_config):
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
     pytest.importorskip("triton")
-    from causal_tuner.modeling.config import ModelConfig
     positions = torch.arange(34, device="cuda").reshape(2, 17)*60000
-    cosine, sine = rotary_values(positions, ModelConfig(), dtype)
+    cosine, sine = rotary_values(positions, full_config, dtype)
     x = torch.randn(2, 17, heads, 128, device="cuda", dtype=dtype, requires_grad=True)
     reference = x.detach().clone().requires_grad_(True)
-    even, odd = reference[..., :64:2], reference[..., 1:64:2]
+    left, right = reference[..., :32], reference[..., 64:96]
     c, s = cosine.unsqueeze(-2), sine.unsqueeze(-2)
-    expected = torch.cat((torch.stack((even*c-odd*s, odd*c+even*s), -1).flatten(-2), reference[..., 64:]), -1)
+    expected = torch.cat((left*c-right*s, reference[..., 32:64], right*c+left*s, reference[..., 96:]), -1)
     actual = rotate(x, cosine, sine)
     tolerance = 0 if dtype == torch.bfloat16 else 2e-6
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
-    torch.testing.assert_close(actual[..., 64:], x[..., 64:], rtol=0, atol=0)
+    torch.testing.assert_close(actual[..., 32:64], x[..., 32:64], rtol=0, atol=0)
+    torch.testing.assert_close(actual[..., 96:], x[..., 96:], rtol=0, atol=0)
     go = torch.randn_like(x)
     torch.testing.assert_close(torch.autograd.grad(actual, x, go)[0], torch.autograd.grad(expected, reference, go)[0], rtol=tolerance, atol=tolerance)
 
@@ -123,17 +123,16 @@ def test_swiglu_extreme_inputs_and_tail_tiles(dtype):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("strided", [False, True])
-def test_fused_rotary_values_preserve_full_range_argument_reduction(dtype, strided):
+def test_fused_rotary_values_preserve_full_range_argument_reduction(dtype, strided, full_config):
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
     pytest.importorskip("triton")
-    from causal_tuner.modeling.config import ModelConfig
-    config = ModelConfig()
+    config = full_config
     positions = torch.randint(config.max_position_embeddings, (3, 1031), device="cuda")
     positions[0, :4] = torch.tensor([0, 1, 131072, config.max_position_embeddings-1], device="cuda")
     if strided:
         positions = positions[:, ::2]
     channel = torch.arange(0, config.rotary_dim, 2, device="cuda", dtype=torch.float32)
-    angle = positions.float()[..., None]*(1.0/(config.rope_theta**(channel/config.rotary_dim)))
+    angle = positions.float()[..., None]*(1.0/(config.rope_theta**(channel/config.head_dim)))
     for actual, expected in zip(rotary_values(positions, config, dtype), (angle.cos().to(dtype), angle.sin().to(dtype))):
         torch.testing.assert_close(actual, expected, rtol=0, atol=1e-7 if dtype == torch.float32 else 0)

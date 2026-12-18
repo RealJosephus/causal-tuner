@@ -1,85 +1,102 @@
-"""Decoder architecture configuration and small-model fixtures."""
+"""Qwen2 configuration with proportional rotary embeddings."""
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import MISSING, asdict, dataclass, fields
+from importlib.resources import files
+import json
 import math
 
 
 @dataclass(frozen=True)
 class ModelConfig:
-    hidden_size: int = 4096
-    intermediate_size: int = 13568
-    vocab_size: int = 185600
-    num_hidden_layers: int = 40
-    num_attention_heads: int = 32
-    num_key_value_heads: int = 1
-    head_dim: int = 128
-    partial_rotary_factor: float = 0.5
-    rope_theta: float = 1e9
-    rms_norm_eps: float = 1e-6
-    max_position_embeddings: int = 2097152
-    pad_token_id: int = 151329
-    eos_token_id: int = 151650
-    attention_bias: bool = True
+    hidden_size: int
+    intermediate_size: int
+    vocab_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    partial_rotary_factor: float
+    rope_theta: float
+    rms_norm_eps: float
+    max_position_embeddings: int
+    pad_token_id: int
+    eos_token_id: int | list[int]
+    initializer_range: float
+    rope_factor: float = 1.0
     attention_dropout: float = 0.0
     hidden_act: str = "silu"
     tie_word_embeddings: bool = False
-    rope_style: str = "gpt-j"
-    rope_scaling: dict | None = None
     sliding_window: int | None = None
     use_sliding_window: bool = False
-    initializer_range: float = 0.02
 
     def __post_init__(self):
         for key in ("hidden_size", "intermediate_size", "vocab_size", "num_hidden_layers",
-                    "num_attention_heads", "head_dim", "max_position_embeddings"):
+                    "num_attention_heads", "num_key_value_heads", "head_dim", "max_position_embeddings"):
             if type(getattr(self, key)) is not int or getattr(self, key) <= 0:
                 raise ValueError(f"{key} must be a positive integer")
-        if self.num_key_value_heads != 1 or self.hidden_size != self.num_attention_heads * self.head_dim:
-            raise ValueError("Only MQA with hidden_size = heads * head_dim is supported")
-        if self.rotary_dim <= 0 or self.rotary_dim % 2 or self.rotary_dim > self.head_dim:
-            raise ValueError("The partial rotary dimension must be positive and even")
-        if (self.rope_style != "gpt-j" or self.rope_scaling is not None or self.sliding_window is not None
-                or self.use_sliding_window or self.tie_word_embeddings or not self.attention_bias
+        if self.num_attention_heads % self.num_key_value_heads or self.hidden_size != self.num_attention_heads * self.head_dim:
+            raise ValueError("Expected equal KV groups and hidden_size = num_attention_heads * head_dim")
+        if (self.head_dim % 2 or type(self.partial_rotary_factor) not in (int, float)
+                or not 0 < self.partial_rotary_factor <= 1 or not self.rotary_dim):
+            raise ValueError("Proportional RoPE requires even head_dim and at least one active pair")
+        if (self.sliding_window is not None or self.use_sliding_window or self.tie_word_embeddings
                 or self.attention_dropout != 0 or self.hidden_act != "silu"):
             raise ValueError("Unsupported architecture settings")
-        for key in ("rope_theta", "rms_norm_eps", "initializer_range"):
-            if not math.isfinite(getattr(self, key)) or getattr(self, key) <= 0:
+        for key in ("rope_theta", "rope_factor", "rms_norm_eps", "initializer_range"):
+            value = getattr(self, key)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{key} must be finite and positive")
-        for value in (self.pad_token_id, *([self.eos_token_id] if isinstance(self.eos_token_id, int)
-                                          else self.eos_token_id)):
-            if not 0 <= value < self.vocab_size:
-                raise ValueError("Special token IDs must index the vocabulary")
+        if not self.eos_ids or any(type(i) is not int or not 0 <= i < self.vocab_size
+                                   for i in (self.pad_token_id, *self.eos_ids)):
+            raise ValueError("Special token IDs must index the vocabulary")
+
+    @property
+    def eos_ids(self):
+        return tuple(self.eos_token_id) if isinstance(self.eos_token_id, list) else (self.eos_token_id,)
+
+    @property
+    def kv_size(self):
+        return self.num_key_value_heads * self.head_dim
 
     @property
     def rotary_dim(self):
-        return int(self.head_dim * self.partial_rotary_factor)
+        return 2 * int(self.head_dim * self.partial_rotary_factor // 2)
 
     @classmethod
     def from_dict(cls, raw):
-        raw = dict(raw)
-        rope = raw.get("rope_scaling") or raw.get("rope_parameters", raw.get("rope_scaling"))
-        if rope is not None:
-            if not isinstance(rope, dict):
-                raise ValueError("RoPE parameters must be a mapping")
-            if rope.get("rope_type", rope.get("type", "default")) != "default":
-                raise ValueError("Only unscaled RoPE is supported")
-            for name in ("rope_theta", "partial_rotary_factor"):
-                if name in rope:
-                    raw[name] = rope[name]
-            raw["rope_scaling"] = None
-        return cls(**{f.name: raw[f.name] for f in fields(cls) if f.name in raw})
-
-    @classmethod
-    def tiny(cls):
-        return cls(hidden_size=32, intermediate_size=68, vocab_size=97, num_hidden_layers=2,
-                   num_attention_heads=4, head_dim=8, pad_token_id=0, eos_token_id=1)
+        if raw.get("model_type") != "qwen2":
+            raise ValueError("Expected a Qwen2 checkpoint")
+        if (not raw.get("attention_bias", True) or raw.get("quantization_config")
+                or any(kind != "full_attention" for kind in (raw.get("layer_types") or []))):
+            raise ValueError("Expected floating-point Qwen2 weights with full attention and Q/K/V biases")
+        rope = raw.get("rope_parameters")
+        if (not isinstance(rope, dict) or rope.get("rope_type") != "proportional"
+                or "rope_theta" not in rope or "partial_rotary_factor" not in rope):
+            raise ValueError("Expected proportional rope_parameters with rope_theta and partial_rotary_factor")
+        values = {f.name: raw[f.name] for f in fields(cls) if f.name in raw}
+        values.update(rope_theta=rope["rope_theta"], partial_rotary_factor=rope["partial_rotary_factor"],
+                      rope_factor=rope.get("factor", 1.0))
+        missing = [f.name for f in fields(cls) if f.default is MISSING and f.name not in values]
+        if missing:
+            raise ValueError(f"Missing Qwen2 configuration fields: {missing}")
+        return cls(**values)
 
     def to_dict(self):
-        return asdict(self)
+        values = asdict(self)
+        values["rope_parameters"] = {"rope_type": "proportional", "rope_theta": values.pop("rope_theta"),
+                                     "partial_rotary_factor": values.pop("partial_rotary_factor")}
+        if values.pop("rope_factor") != 1.0:
+            values["rope_parameters"]["factor"] = self.rope_factor
+        return {"model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"], **values}
 
-    def parameter_counts(self, rank=256):
-        h, i, d, v = self.hidden_size, self.intermediate_size, self.head_dim, self.vocab_size
-        decoder = 2*h*h + 2*d*h + 3*i*h + h + 2*d + 2*h
+    def parameter_counts(self, rank):
+        h, i, kv, v = self.hidden_size, self.intermediate_size, self.kv_size, self.vocab_size
+        decoder = 2*h*h + 2*kv*h + 3*i*h + h + 2*kv + 2*h
         base = self.num_hidden_layers * decoder + 2*v*h + h
-        adapters = self.num_hidden_layers * rank * (9*h + 3*i + 2*d)
+        adapters = self.num_hidden_layers * rank * (9*h + 3*i + 2*kv)
         return base, adapters
+
+
+def smoke_config():
+    """Small synthetic fixture for smoke tests and bounded MLP probes."""
+    return ModelConfig.from_dict(json.loads(files("causal_tuner").joinpath("smoke_config.json").read_text("utf-8")))

@@ -3,53 +3,60 @@
 import torch
 
 
-def probe_backends(args, device):
+def probe_backends(args, device, config):
     from .attention import flash_dense
     from .reference import dense_attention as dense_reference
     # Keep the training RNG untouched by compilation and numerical probes.
     with torch.random.fork_rng(devices=[device]):
         torch.manual_seed(19)
-        q = torch.randn(1, 65, 4, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
-        k = torch.randn(1, 65, 1, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+        q = torch.randn(1, 65, config.num_attention_heads, config.head_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+        k = torch.randn(1, 65, config.num_key_value_heads, config.head_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
         v = torch.randn_like(k, requires_grad=True)
         spans = ((0, 0, 65),)
         upstream = torch.randn_like(q)
         from .core_cuda import RMS
-        from ..modeling.config import ModelConfig
+        from ..modeling.config import smoke_config
         from ..modeling.rotary import rotary_values, rotate
-        x = torch.randn(7, 4096, device=device, dtype=torch.bfloat16, requires_grad=True)
-        w = torch.ones(4096, device=device, dtype=torch.bfloat16)
-        normalized = RMS.apply(x, w, 1e-6)
-        reference = (x.float()*torch.rsqrt(x.float().square().mean(-1, keepdim=True)+1e-6)).bfloat16()
+        x = torch.randn(7, config.hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True)
+        w = torch.ones(config.hidden_size, device=device, dtype=torch.bfloat16)
+        normalized = RMS.apply(x, w, config.rms_norm_eps)
+        reference = (x.float()*torch.rsqrt(x.float().square().mean(-1, keepdim=True)+config.rms_norm_eps)).bfloat16()
         torch.testing.assert_close(normalized, reference, rtol=.03, atol=.03)
         go = torch.randn_like(x)
         torch.testing.assert_close(torch.autograd.grad(normalized, x, go)[0], torch.autograd.grad(reference, x, go)[0], rtol=.03, atol=.03)
-        cosine, sine = rotary_values(torch.arange(65, device=device)[None]*30000, ModelConfig(), q.dtype)
+        positions = torch.arange(65, device=device)[None]*(config.max_position_embeddings-1)//64
+        cosine, sine = rotary_values(positions, config, q.dtype)
         rotated = rotate(q, cosine, sine)
-        c, s = cosine.unsqueeze(-2), sine.unsqueeze(-2)
-        even, odd = q[..., :64:2], q[..., 1:64:2]
-        reference = torch.cat((torch.stack((even*c-odd*s, odd*c+even*s), -1).flatten(-2), q[..., 64:]), -1)
+        # Qwen2 repeats a zero-padded frequency vector across both head halves.
+        half = config.head_dim//2
+        indices = torch.arange(half, device=device, dtype=torch.float32)
+        inverse = 1.0 / (config.rope_theta ** (indices/half)) / config.rope_factor
+        inverse[config.rotary_dim//2:] = 0
+        angles = positions[..., None, None].float()*inverse.repeat(2)
+        reference = (q*angles.cos().to(q.dtype)
+                     + torch.cat((-q[..., half:], q[..., :half]), -1)*angles.sin().to(q.dtype))
         torch.testing.assert_close(rotated, reference, rtol=.03, atol=.03)
         torch.testing.assert_close(torch.autograd.grad(rotated, q, upstream)[0], torch.autograd.grad(reference, q, upstream)[0], rtol=.03, atol=.03)
         from .core_cuda import rotate_owned_qk
         owned_q, owned_k = q.detach().clone().flatten(-2), k.detach().clone().flatten(-2)
-        rotate_owned_qk(owned_q, owned_k, cosine, sine, 128)
+        rotate_owned_qk(owned_q, owned_k, cosine, sine, config.head_dim)
         torch.testing.assert_close(owned_q.reshape_as(q), rotate(q, cosine, sine), rtol=0, atol=0)
         torch.testing.assert_close(owned_k.reshape_as(k), rotate(k, cosine, sine), rtol=0, atol=0)
         from ..modeling.model import MLP, RMSNorm, Runtime
         from .loss import projection_loss
-        mlp = MLP(ModelConfig.tiny(), Runtime(rank=4, mlp_tile=5), device)
+        fixture = smoke_config()
+        mlp = MLP(fixture, Runtime(rank=4, mlp_tile=5), device)
         for name, parameter in mlp.named_parameters():
             if "lora_B" in name:
                 torch.nn.init.normal_(parameter, std=.1)
         if args.quantization == "nf4":
             for projection in (mlp.gate_proj, mlp.up_proj, mlp.down_proj):
                 projection.install_nf4(projection.weight.detach(), device)
-        inputs = torch.randn(2, 7, 32, device=device, dtype=torch.bfloat16, requires_grad=True)
+        inputs = torch.randn(2, 7, fixture.hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True)
         if args.lora and args.dtype == "bfloat16":
-            norm = RMSNorm(32, 1e-6, torch.bfloat16, device)
+            norm = RMSNorm(fixture.hidden_size, config.rms_norm_eps, torch.bfloat16, device)
             norm.weight.requires_grad_(False)
-            signal = go.flatten()[:inputs.numel()].reshape_as(inputs)
+            signal = torch.randn_like(inputs)
             exact = torch.autograd.grad(norm(inputs), inputs, signal)[0].float()
             approximate = torch.autograd.grad(norm(inputs, reuse_grad=True), inputs, signal.clone())[0].float()
             if (approximate-exact).norm() > .005*exact.norm():
@@ -64,7 +71,7 @@ def probe_backends(args, device):
         parameters = (inputs, *(p for p in mlp.parameters() if p.requires_grad))
         for a, e in zip(torch.autograd.grad(actual, parameters, signal), torch.autograd.grad(reference, parameters, signal)):
             torch.testing.assert_close(a, e, rtol=.05, atol=.005)
-        loss_head = torch.randn(4099, 32, device=device, dtype=torch.float32, requires_grad=True)
+        loss_head = torch.randn(4099, fixture.hidden_size, device=device, dtype=torch.float32, requires_grad=True)
         targets = torch.randint(4099, (2, 7), device=device)
         weights = torch.rand(2, 7, device=device)
         actual = projection_loss(inputs, loss_head, targets, weights, token_budget=5)
@@ -94,7 +101,7 @@ def probe_backends(args, device):
                 torch.testing.assert_close(a, e, rtol=.05, atol=.05)
         if args.loss_implementation == "cut":
             hidden = q[:, :, 0]
-            head = torch.randn(257, 128, device=device, dtype=torch.bfloat16)
+            head = torch.randn(257, config.head_dim, device=device, dtype=torch.bfloat16)
             targets = torch.randint(257, (1, 65), device=device)
             weights = torch.rand(1, 65, device=device)
             actual = projection_loss(hidden, head, targets, weights, implementation="cut", cut_chunk_size=17)

@@ -22,13 +22,6 @@ def file_hash(path):
     return digest.hexdigest()
 
 
-def signatures_match(saved, current):
-    """Match the current compatibility fields against saved metadata."""
-    if not isinstance(saved, dict) or not isinstance(current, dict):
-        return False
-    return all(key in saved and saved[key] == value for key, value in current.items())
-
-
 def json_write(path, value):
     with Path(path).open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(value, handle, indent=2, sort_keys=True)
@@ -172,7 +165,7 @@ def latest_checkpoint(output, signature):
         if not json.loads((path/"manifest.json").read_text()).get("committed"):
             continue
         manifest = read_manifest(path)
-        if not signatures_match(manifest["signature"], signature):
+        if manifest["signature"] != signature:
             incompatible = True
             continue
         return path, manifest
@@ -238,16 +231,23 @@ def restore_checkpoint(path, manifest, model, optimizer, *, require_optimizer=Tr
     return manifest["step"], manifest["cursor"]
 
 
-def copy_tokenizer(source, destination):
-    if source is not None:
+def copy_assets(destination, tokenizer_directory, base_directory):
+    if tokenizer_directory is not None:
         from ..data.tokenizer import tokenizer_files
-        for path in tokenizer_files(source):
-            target = destination/path.relative_to(source)
+        for path in tokenizer_files(tokenizer_directory):
+            target = destination/path.relative_to(tokenizer_directory)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
+    # Generation constraints belong to the base model even when a separate
+    # tokenizer source supplies the chat template.
+    if base_directory is not None:
+        generation = Path(base_directory)/"generation_config.json"
+        if generation.is_file():
+            shutil.copyfile(generation, destination/generation.name)
 
 
-def export_hf(model, destination, metadata, *, merge=True, host_budget=72*GIB, tokenizer_directory=None):
+def export_hf(model, destination, metadata, *, merge=True, host_budget=72*GIB, tokenizer_directory=None,
+              base_directory=None):
     """Export a single safetensors file, with no whole-model CPU copy."""
     from ..modeling.lora import Projection
     destination = Path(destination)
@@ -281,14 +281,16 @@ def export_hf(model, destination, metadata, *, merge=True, host_budget=72*GIB, t
 
     with torch.no_grad():
         write_generated_safetensors(temporary/"model.safetensors", specifications.items(), materialize, host_budget=host_budget)
-    json_write(temporary/"config.json", {**metadata, **model.config.to_dict(), "torch_dtype": str(model.runtime.base_dtype).split(".")[-1]})
+    json_write(temporary/"config.json", {**metadata, **model.config.to_dict(),
+                                        "dtype": str(model.runtime.base_dtype).split(".")[-1]})
     json_write(temporary/"export_provenance.json", {"merged": bool(merge and model.runtime.rank),
                "base": "dequantized_nf4" if any(getattr(m, "quantized", None) is not None for m in model.modules()) else "unquantized"})
-    copy_tokenizer(tokenizer_directory, temporary)
+    copy_assets(temporary, tokenizer_directory, base_directory)
     temporary.replace(destination)
 
 
-def export_adapter(model, destination, *, base_identity, host_budget=72*GIB, tokenizer_directory=None):
+def export_adapter(model, destination, *, base_identity, host_budget=72*GIB, tokenizer_directory=None,
+                   base_directory=None):
     if not model.runtime.rank:
         raise ValueError("Adapter export requires LoRA")
     destination = Path(destination)
@@ -316,5 +318,5 @@ def export_adapter(model, destination, *, base_identity, host_budget=72*GIB, tok
         "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
         "modules_to_save": tables or None, "inference_mode": True})
     json_write(temporary/"export_provenance.json", {"base": "nf4" if any(getattr(m, "quantized", None) is not None for m in model.modules()) else "unquantized"})
-    copy_tokenizer(tokenizer_directory, temporary)
+    copy_assets(temporary, tokenizer_directory, base_directory)
     temporary.replace(destination)

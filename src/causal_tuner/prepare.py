@@ -120,8 +120,9 @@ def main(argv=None):
                                 args.token, weights=False, initial_delay=args.hf_retry_initial_delay,
                                 max_delay=args.hf_retry_max_delay)
                  if args.processor_repo_id or args.processor_revision else directory)
-    config = ModelConfig.from_dict(json.loads((directory/"config.json").read_text()))
-    print(prepare_dataset(args, TrainingTokenizer(processor), config.vocab_size))
+    config = ModelConfig.from_dict(json.loads((directory/"config.json").read_text(encoding="utf-8")))
+    tokenizer = TrainingTokenizer(processor)
+    print(prepare_dataset(args, tokenizer, tokenizer.validate(config)))
 
 
 if __name__ == "__main__":

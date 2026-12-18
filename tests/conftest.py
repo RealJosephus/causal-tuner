@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -12,8 +15,15 @@ def reproducible():
 
 @pytest.fixture
 def tiny_config():
+    from causal_tuner.modeling.config import smoke_config
+    return smoke_config()
+
+
+@pytest.fixture
+def full_config():
     from causal_tuner.modeling.config import ModelConfig
-    return ModelConfig.tiny()
+    path = Path(__file__).parent/"fixtures"/"qwen2"/"config.json"
+    return ModelConfig.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
 @pytest.fixture
@@ -26,7 +36,6 @@ def args():
 
 @pytest.fixture
 def tokenizer(tmp_path):
-    import json
     from tokenizers import Tokenizer, models, pre_tokenizers
     from causal_tuner.data.tokenizer import TrainingTokenizer
     directory = tmp_path/"tokenizer"

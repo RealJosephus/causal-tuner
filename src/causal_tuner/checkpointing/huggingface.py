@@ -19,7 +19,7 @@ def resolve_assets(repo, revision=None, token=None, *, weights=True, adapter=Fal
     from huggingface_hub import HfApi, snapshot_download
     options = dict(initial_delay=initial_delay, max_delay=max_delay)
     revision = retry(lambda: HfApi(token=token).model_info(repo, revision=revision).sha, **options)
-    patterns = ["adapter_config.json" if adapter else "config.json", *TOKENIZER_PATTERNS]
+    patterns = ["adapter_config.json" if adapter else "config.json", "generation_config.json", *TOKENIZER_PATTERNS]
     if weights:
         patterns += ["adapter_model.safetensors"] if adapter else ["*.safetensors", "*.safetensors.index.json"]
     return Path(retry(lambda: snapshot_download(repo_id=repo, revision=revision, token=token, allow_patterns=patterns), **options))
@@ -43,7 +43,9 @@ def weight_files(directory):
 
 def base_identity(directory):
     mapping = weight_files(directory)
+    generation = Path(directory)/"generation_config.json"
     return {"config": file_hash(Path(directory)/"config.json"),
+            "generation": file_hash(generation) if generation.is_file() else None,
             "weights": {f: file_hash(Path(directory)/f) for f in sorted(set(mapping.values()))}}
 
 

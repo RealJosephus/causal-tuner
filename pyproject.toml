@@ -32,7 +32,7 @@ causal-tune-merge = "causal_tuner.merge:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-causal_tuner = ["arguments.json"]
+causal_tuner = ["arguments.json", "smoke_config.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

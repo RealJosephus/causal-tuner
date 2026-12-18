@@ -10,20 +10,19 @@ from causal_tuner.kernels.loss import projection_loss
 from conftest import batch
 
 
-def test_fixed_parameter_counts():
-    from causal_tuner.modeling.config import ModelConfig
-    assert ModelConfig().parameter_counts() == (9_574_004_736, 796_917_760)
-    model = CausalLM(ModelConfig(), Runtime(), device="meta")
-    assert sum(p.numel() for p in model.parameters() if not p.requires_grad) == 9_574_004_736
+def test_full_parameter_counts(full_config):
+    assert full_config.parameter_counts(256) == (9_565_616_128, 796_917_760)
+    model = CausalLM(full_config, Runtime(), device="meta")
+    assert sum(p.numel() for p in model.parameters() if not p.requires_grad) == 9_565_616_128
     assert sum(p.numel() for p in model.parameters() if p.requires_grad) == 796_917_760
 
 
 @pytest.mark.parametrize("max_positions", [32768, 4194304])
-def test_checkpoint_config_controls_model_and_position_range(max_positions):
+def test_checkpoint_config_controls_model_and_position_range(max_positions, tiny_config):
     from causal_tuner.modeling.config import ModelConfig
-    expected = replace(ModelConfig.tiny(), max_position_embeddings=max_positions,
-                       rope_theta=10000., partial_rotary_factor=1., rms_norm_eps=1e-5)
-    config = ModelConfig.from_dict({**expected.to_dict(), "model_type": "fixture"})
+    expected = replace(tiny_config, max_position_embeddings=max_positions, num_key_value_heads=2,
+                       rope_theta=500000., partial_rotary_factor=1., rms_norm_eps=1e-5)
+    config = ModelConfig.from_dict(expected.to_dict())
     assert config == expected
     model = CausalLM(config, Runtime(rank=0, base_dtype=torch.float32, compute_dtype=torch.float32,
                                     attention="vanilla", checkpoint=False))
@@ -52,19 +51,30 @@ def test_contiguous_segments_and_shifted_weights():
     assert targets.tolist() == [[3, 0, 0, 0, 0, 0, 9, 0]]
 
 
-def test_partial_rotary_at_large_positions(tiny_config):
-    q = torch.randn(1, 3, 4, 8, requires_grad=True)
-    positions = torch.tensor([[0, 1999999, 2000000]])
-    cosine, sine = rotary_values(positions, tiny_config, torch.float32)
+@pytest.mark.parametrize("fraction,factor", [(.25, 2.5), (.5, 1.), (.75, 1.), (1., 1.)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_proportional_rotary_at_large_positions(full_config, fraction, factor, dtype):
+    config = replace(full_config, partial_rotary_factor=fraction, rope_factor=factor)
+    positions = torch.tensor([[0, 17, 2000000, config.max_position_embeddings-1]])
+    q = torch.randn(1, 4, 3, config.head_dim, dtype=dtype, requires_grad=True)
+    cosine, sine = rotary_values(positions, config, dtype)
     actual = rotate(q, cosine, sine)
-    expected = q.clone()
-    for token, position in enumerate(positions[0]):
-        for channel in range(0, 4, 2):
-            angle = position.float()/(tiny_config.rope_theta**(channel/4))
-            expected[0, token, :, channel] = q[0, token, :, channel]*angle.cos()-q[0, token, :, channel+1]*angle.sin()
-            expected[0, token, :, channel+1] = q[0, token, :, channel+1]*angle.cos()+q[0, token, :, channel]*angle.sin()
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(actual[..., 4:], q[..., 4:])
+    half = config.head_dim//2
+    active = int(fraction*half)
+    assert cosine.shape == sine.shape == (1, 4, active)
+    # Full Qwen2 frequency vector with zero angles in the inactive planes.
+    inv = 1. / (config.rope_theta ** (torch.arange(half).float()/half)) / factor
+    inv[active:] = 0.
+    angles = positions[..., None, None].float()*inv.repeat(2)
+    expected = q*angles.cos().to(dtype) + torch.cat((-q[..., half:], q[..., :half]), -1)*angles.sin().to(dtype)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    signal = torch.randn_like(q)
+    grad = torch.autograd.grad(actual, q, signal)[0]
+    torch.testing.assert_close(grad, torch.autograd.grad(expected, q, signal)[0], rtol=0, atol=0)
+    for start in (0, half):
+        fixed = slice(start+active, start+half)
+        assert torch.equal(actual[..., fixed], q[..., fixed])
+        assert torch.equal(grad[..., fixed], signal[..., fixed])
 
 
 @pytest.mark.parametrize("train_head", [False, True])

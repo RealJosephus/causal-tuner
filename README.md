@@ -1,8 +1,14 @@
 # Causal Tuner
 
-Causal Tuner provides single-device LoRA training, dataset preparation, checkpoint continuation, and weight export for a supported MQA decoder architecture. It integrates with Hugging Face Hub for data and checkpoint storage, and with Weights & Biases for optional run tracking.
+Causal Tuner provides single-device training, dataset preparation, checkpoint continuation, and weight export for Qwen2 decoders with proportional RoPE. It integrates with Hugging Face Hub for data and checkpoint storage, and with Weights & Biases for optional run tracking.
 
-Model loading reads dimensions, context length, and RoPE settings from the model's configuration and requires the supported architecture defined in [config.py](src/causal_tuner/modeling/config.py) and standard safetensors weights. Python code from model repositories is not imported.
+## Model files
+
+Point `--repo-id` at a native `Qwen2ForCausalLM` directory or Hub repository with `config.json`, standard safetensors weights, `tokenizer.json` and `tokenizer_config.json`. Single-file and indexed sharded weights are supported. Training uses the stored projection layout and the original scale of `lm_head` throughout loading, loss computation, adapter merging and export. Model repository Python code is never imported.
+
+The [configuration loader](src/causal_tuner/modeling/config.py) reads the model dimensions, head counts, context limit, normalization settings, vocabulary size and special token IDs from `config.json`. It expects full attention, Q/K/V biases, a SiLU-gated MLP and independent embedding and output tables. The nested `rope_parameters` object must specify `rope_type: "proportional"`, `rope_theta` and `partial_rotary_factor`. Each active coordinate pairs with its counterpart in the second half of the head. Frequencies use the full head width. The remaining channels in each half pass through unchanged.
+
+Use the model's tokenizer for preparation and training. Its IDs must be contiguous and its pad and EOS settings must match the model. The weight tables can contain additional padding rows. Training examples can only reference tokenizer IDs, while the output projection retains the full configured vocabulary width. Exports preserve the base `generation_config.json` when supplied, including suppression of unused rows.
 
 ## Installation
 
@@ -103,7 +109,7 @@ Epoch-based streaming reads to EOF without a counting pass and requires an integ
 
 CUDA attention uses FlashAttention 2 with native MQA and packed-sequence layouts. Projections and MLPs use LoRA backward operators, SwiGLU, and bounded workspaces. The fused projection loss processes supervised rows in tiles. RMSNorm, RoPE, and NF4 decoding use CUDA kernels. CPU and `vanilla` attention paths provide small-model reference implementations; CUDA execution does not silently fall back to them.
 
-`--gradient-checkpointing auto` selects activation retention, caching, and checkpointing from the model configuration and the tokens in each execution pack. The automatic cache policy applies to the default architecture with rank-256 LoRA, frozen tables, unquantized BF16 base/compute, FP32 trainable state, FlashAttention 2, and single-layer checkpoint groups. Other configurations use checkpointing. The selection rules are defined in [execution.py](src/causal_tuner/training/execution.py).
+`--gradient-checkpointing auto` selects activation retention, caching, and checkpointing from the model configuration and the tokens in each execution pack. The automatic cache policy applies to rank-256 LoRA, frozen tables, unquantized BF16 base/compute, FP32 trainable state, FlashAttention 2, and single-layer checkpoint groups. It uses the configured layer dimensions and the available device memory to limit its cache budgets. Other configurations use checkpointing. The selection rules are defined in [execution.py](src/causal_tuner/training/execution.py).
 
 Explicit `enabled` always checkpoints, while `disabled` retains activations. `--remat-group-size` adds an outer checkpoint over a group of layers. `--remat-inner-checkpoint False` retains intermediate activations during group replay instead of adding inner layer checkpoints. Groups of size one are unchanged.
 

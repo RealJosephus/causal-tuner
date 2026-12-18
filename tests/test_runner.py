@@ -18,7 +18,7 @@ def runner_assets(tmp_path, args, tiny_config):
     pytest.importorskip("triton")
     source = tmp_path/"model"
     initial = CausalLM(tiny_config, Runtime(rank=0, base_dtype=torch.float32, compute_dtype=torch.float32, attention="vanilla"))
-    export_hf(initial, source, {"model_type": "test_fixture"})
+    export_hf(initial, source, {})
     tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "[PAD]": 1, "[EOS]": 2, "one": 3, "two": 4, "three": 5}, unk_token="[UNK]"))
     tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     tokenizer.save(str(source/"tokenizer.json"))
@@ -180,7 +180,7 @@ def test_completed_run_omits_source_metadata_and_exits_without_loading_model(tmp
     source = tmp_path/"base"
     base = CausalLM(tiny_config, Runtime(rank=0, base_dtype=torch.float32, compute_dtype=torch.float32,
                                        attention="vanilla"))
-    io.export_hf(base, source, {"model_type": "fixture"}, tokenizer_directory=tmp_path/"tokenizer")
+    io.export_hf(base, source, {}, tokenizer_directory=tmp_path/"tokenizer")
     dataset = tmp_path/"data.jsonl"
     dataset.write_text(json.dumps({"text": "one two three"}))
     args.repo_id, args.dataset_name = str(source), str(dataset)
@@ -194,7 +194,7 @@ def test_completed_run_omits_source_metadata_and_exits_without_loading_model(tmp
     def completed(output, signature):
         assert set(signature) == {"base", "data", "arguments", "runtime", "format"}
         manifest = io.read_manifest(checkpoint)
-        manifest["signature"] = {**signature, "implementation": "unused-source-metadata"}
+        manifest["signature"] = signature
         io.json_write(checkpoint/"manifest.json", manifest)
         snapshots.append((checkpoint/"manifest.json").read_bytes())
         return latest(output, signature)

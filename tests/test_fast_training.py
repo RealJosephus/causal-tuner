@@ -58,13 +58,12 @@ def test_fused_tiled_mlp_independent_gradients(tiny_config, dtype, train_input, 
 
 
 @pytest.mark.parametrize("kind", ["mlp", "projection"])
-def test_full_width_bf16_tiles_against_independent_autograd(kind):
+def test_full_width_bf16_tiles_against_independent_autograd(kind, full_config):
     require_cuda()
-    from causal_tuner.modeling.config import ModelConfig
     from causal_tuner.kernels.linear import project_group
     torch.manual_seed(1701)
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-    module = (MLP(ModelConfig(), Runtime(rank=256, mlp_tile=4096), "cuda") if kind == "mlp"
+    module = (MLP(full_config, Runtime(rank=256, mlp_tile=4096), "cuda") if kind == "mlp"
               else Projection(4096, 4096, rank=256, device="cuda"))
     for name, parameter in module.named_parameters():
         if "lora_B" in name:
@@ -119,10 +118,11 @@ def test_shared_qkv_with_bias_and_fp32_adapter_accumulation(ranks):
         assert module.weight.grad is module.bias.grad is None
 
 
-@pytest.mark.parametrize("vocab", [97, 185600])
+@pytest.mark.parametrize("vocab", [97, pytest.param(None, id="full-vocab")])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_fused_loss_large_vocabulary_and_scaled_gradient(vocab, dtype):
+def test_fused_loss_large_vocabulary_and_scaled_gradient(vocab, dtype, full_config):
     require_cuda()
+    vocab = full_config.vocab_size if vocab is None else vocab
     x = torch.randn(1, 7, 32, device="cuda", dtype=dtype, requires_grad=True)
     head = torch.randn(vocab, 32, device="cuda", dtype=torch.float32, requires_grad=True)*.1
     head.retain_grad()

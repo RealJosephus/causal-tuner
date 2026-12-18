@@ -82,7 +82,7 @@ def load_prepared(args, processing):
         manifest_path = Path(retry(lambda: hf_hub_download(args.dataset_name, "manifest.json", repo_type="dataset",
                                   revision=revision, token=args.token), **options))
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("version") not in (2, 3) or manifest.get("format") != "huggingface_datasets":
+    if manifest.get("version") != 3 or manifest.get("format") != "huggingface_datasets":
         raise ValueError("Unsupported prepared format; rebuild the dataset with causal-tune-prepare")
     if manifest.get("processing") != processing:
         raise ValueError("Prepared tokenizer or processing signature mismatch")

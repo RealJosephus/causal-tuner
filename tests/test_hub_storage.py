@@ -285,15 +285,15 @@ def test_checkpoint_and_export_match_current_fields_without_updating_saved_metad
     args.hub_model_repo_id = "owner/run"
     model, optimizer, _ = model_state(args, tiny_config)
     signature = {"base": "same-base", "data": "same-data", "arguments": {"batch": 1}, "runtime": {"torch": "same"}}
-    saved = {**signature, "implementation": "unused-source-metadata"}
     remote = HubCheckpoint(args)
-    remote.save(model, optimizer, **{**save_options(), "signature": saved})
+    remote.save(model, optimizer, **{**save_options(), "signature": signature})
     directory = tmp_path/"adapter"
     export_adapter(model, directory, base_identity="owner/base")
-    remote.publish_export(directory, step=1, signature=saved, kind="adapter")
+    remote.publish_export(directory, step=1, signature=signature, kind="adapter")
     before, events = copy.deepcopy(hub.repos), list(hub.events)
     assert remote.latest(signature)[1]["step"] == 1
     assert remote.export_complete(1, signature, "adapter")
+    assert not remote.export_complete(1, {k: v for k, v in signature.items() if k != field}, "adapter")
     changed = {**signature, field: "changed"}
     assert not remote.export_complete(1, changed, "adapter")
     with pytest.raises(ValueError, match="No compatible checkpoint"):

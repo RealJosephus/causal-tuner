@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from ..publishing import HubRepository, json_bytes
-from .io import TensorWriter, checkpoint_manifest, file_hash, restore_checkpoint, signatures_match, validate_manifest, GIB
+from .io import TensorWriter, checkpoint_manifest, file_hash, restore_checkpoint, validate_manifest, GIB
 
 
 class HubCheckpoint:
@@ -23,7 +23,7 @@ class HubCheckpoint:
 
     def latest(self, signature):
         checkpoint = self.load()
-        if checkpoint and not signatures_match(checkpoint[1]["signature"], signature):
+        if checkpoint and checkpoint[1]["signature"] != signature:
             raise ValueError("No compatible checkpoint exists on the Hub; configuration, runtime, model, or data changed")
         return checkpoint
 
@@ -70,7 +70,7 @@ class HubCheckpoint:
         if content is None:
             return False
         marker = json.loads(content)
-        return marker.get("step") == step and signatures_match(marker.get("signature"), signature) and marker.get("kind") == kind
+        return marker.get("step") == step and marker.get("signature") == signature and marker.get("kind") == kind
 
     def publish_export(self, directory, *, step, signature, kind):
         from huggingface_hub import CommitOperationDelete

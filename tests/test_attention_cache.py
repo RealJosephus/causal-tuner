@@ -70,17 +70,16 @@ def test_checkpoint_captures_tile_before_interleaved_forward(tiny_config):
 
 
 @pytest.mark.parametrize('accumulated', [False, True])
-def test_real_fa2_repacked_weighted_gradient(args, monkeypatch, accumulated):
+def test_real_fa2_repacked_weighted_gradient(args, monkeypatch, accumulated, full_config):
     if not torch.cuda.is_available():
         pytest.skip('CUDA is unavailable')
     fa = pytest.importorskip('flash_attn')
     from dataclasses import replace
     from causal_tuner.data.pipeline import collate, compact, normalize
-    from causal_tuner.modeling.config import ModelConfig
     from causal_tuner.training.engine import Trainer, make_optimizer
     for name in ('flash_attn_func', 'flash_attn_varlen_func'):
         monkeypatch.setattr(fa, name, functools.partial(getattr(fa, name), deterministic=True))
-    config = replace(ModelConfig(), hidden_size=512, intermediate_size=1536, vocab_size=4096,
+    config = replace(full_config, hidden_size=512, intermediate_size=1536, vocab_size=4096,
                      num_hidden_layers=4, num_attention_heads=4, pad_token_id=0, eos_token_id=1)
     model = CausalLM(config, Runtime(rank=32, checkpoint=True, attention_cache_budget_bytes=64*1024**2), 'cuda')
     with torch.no_grad():

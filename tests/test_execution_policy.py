@@ -7,7 +7,6 @@ import torch
 
 from causal_tuner.data.microbatch import repack_batches, split_batch
 from causal_tuner.data.segments import canonical_segments, position_ids, prediction_targets, runs
-from causal_tuner.modeling.config import ModelConfig
 from causal_tuner.modeling.model import CausalLM, Runtime
 from causal_tuner.training.engine import Trainer, make_optimizer
 from causal_tuner.training.execution import execution_policy, GIB
@@ -16,18 +15,18 @@ from causal_tuner.training.execution import execution_policy, GIB
 @pytest.mark.parametrize("rows,checkpoint,cache,tile", [
     (8192, False, 28, 0), (12288, False, 28, 0), (16384, False, 24, 0),
     (32768, False, 0, 4096), (131072, True, 0, 4096)])
-def test_calibrated_policy_uses_actual_rows(rows, checkpoint, cache, tile):
-    plan = execution_policy(ModelConfig(), Runtime(adaptive=True), rows, rows,
+def test_calibrated_policy_uses_actual_rows(rows, checkpoint, cache, tile, full_config):
+    plan = execution_policy(full_config, Runtime(adaptive=True), rows, rows,
                             cuda=True, offload=True, quantized=False)
     assert plan.calibrated and plan.checkpoint == checkpoint
     assert plan.mlp_cache_bytes == cache*GIB and plan.mlp_tile == tile
     assert plan.attention_cache_bytes == (38*GIB if rows == 131072 else 0)
 
 
-def test_automatic_cache_leaves_room_for_other_activations_and_adam():
+def test_automatic_cache_leaves_room_for_other_activations_and_adam(full_config):
     runtime = Runtime(adaptive=True)
     def choose(rows, available):
-        return execution_policy(ModelConfig(), runtime, rows, rows, cuda=True, offload=True,
+        return execution_policy(full_config, runtime, rows, rows, cuda=True, offload=True,
                                 quantized=False, available_bytes=available)
     assert choose(8192, 60*GIB).mlp_cache_bytes == 28*GIB
     constrained = choose(15360, 60*GIB)
@@ -43,24 +42,24 @@ def test_automatic_cache_leaves_room_for_other_activations_and_adam():
     assert choose(131072, 0).attention_cache_bytes == 0
 
 
-def test_policy_respects_explicit_controls_and_unsupported_configurations():
+def test_policy_respects_explicit_controls_and_unsupported_configurations(full_config):
     runtime = Runtime(adaptive=True)
     def choose(r=runtime, **extra):
-        return execution_policy(ModelConfig(), r, 131072, 8192,
+        return execution_policy(full_config, r, 131072, 8192,
                                 **dict(cuda=True, offload=True, quantized=False, **extra))
     assert choose().attention_cache_bytes == 0
     assert not choose(replace(runtime, rank=128)).calibrated
     assert not choose(replace(runtime, train_head=True)).calibrated
     assert not choose(replace(runtime, group_size=2)).calibrated
-    assert not execution_policy(ModelConfig(), runtime, 8192, 8192,
+    assert not execution_policy(full_config, runtime, 8192, 8192,
                                 cuda=True, offload=True, quantized=True).calibrated
     plan = choose(replace(runtime, mlp_tile=7, attention_cache_budget_bytes=GIB))
     assert plan.mlp_tile == 7 and plan.attention_cache_bytes == GIB
     for rows in (65536, 131072):
-        assert execution_policy(ModelConfig(), runtime, rows, rows, cuda=True, offload=False,
+        assert execution_policy(full_config, runtime, rows, rows, cuda=True, offload=False,
                                 quantized=False).attention_cache_bytes == 0
     for rows, grouped in ((262144, False), (131072, True)):
-        assert execution_policy(ModelConfig(), runtime, rows, rows, cuda=True, offload=True,
+        assert execution_policy(full_config, runtime, rows, rows, cuda=True, offload=True,
                                 quantized=False, grouped_attention=grouped).attention_cache_bytes == 0
 
 

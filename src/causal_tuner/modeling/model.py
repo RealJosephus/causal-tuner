@@ -72,7 +72,7 @@ class Attention(nn.Module):
         self.config, self.runtime = config, runtime
         kwargs = dict(rank=runtime.rank, base_dtype=runtime.base_dtype, train_dtype=runtime.train_dtype,
                       compute_dtype=runtime.compute_dtype, device=device)
-        h, d = config.hidden_size, config.head_dim
+        h, d = config.hidden_size, config.kv_size
         self.q_proj = Projection(h, h, bias=True, **kwargs)
         self.k_proj = Projection(h, d, bias=True, **kwargs)
         self.v_proj = Projection(h, d, bias=True, **kwargs)
@@ -81,18 +81,20 @@ class Attention(nn.Module):
     def forward(self, x, cosine, sine, segments, spans, attention_end, layout=None, *, residual=None):
         b, s, _ = x.shape
         c, r = self.config, self.runtime
+        q_shape = (b, s, c.num_attention_heads, c.head_dim)
+        kv_shape = (b, s, c.num_key_value_heads, c.head_dim)
         def project(module):
             return tiled(module, x, r.projection_tile, module.parameters())
         from ..kernels.linear import can_fuse, project_group
         if all(can_fuse(module, x) for module in (self.q_proj, self.k_proj, self.v_proj)):
             q, k, v = project_group((self.q_proj, self.k_proj, self.v_proj), x, r.projection_tile,
                                     rotary=(cosine, sine, c.head_dim))
-            q, k = q.reshape(b, s, c.num_attention_heads, c.head_dim), k.reshape(b, s, 1, c.head_dim)
+            q, k = q.reshape(q_shape), k.reshape(kv_shape)
         else:
             q, k, v = (project(module) for module in (self.q_proj, self.k_proj, self.v_proj))
-            q = rotate(q.reshape(b, s, c.num_attention_heads, c.head_dim), cosine, sine)
-            k = rotate(k.reshape(b, s, 1, c.head_dim), cosine, sine)
-        v = v.reshape(b, s, 1, c.head_dim)
+            q = rotate(q.reshape(q_shape), cosine, sine)
+            k = rotate(k.reshape(kv_shape), cosine, sine)
+        v = v.reshape(kv_shape)
         if r.attention == "vanilla":
             y = dense_reference(q, k, v, segments, attention_end)
         else:

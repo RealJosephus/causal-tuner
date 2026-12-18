@@ -20,9 +20,7 @@ def execution_policy(config, runtime, rows, longest, *, cuda, offload, quantized
     calibrated = (runtime.adaptive and cuda and runtime.checkpoint and runtime.group_size == 1
         and runtime.rank == 256 and not runtime.train_embed and not runtime.train_head and not quantized
         and runtime.base_dtype == runtime.compute_dtype == torch.bfloat16 and runtime.train_dtype == torch.float32
-        and runtime.attention == "flash_attention_2"
-        and (config.hidden_size, config.intermediate_size, config.vocab_size, config.num_hidden_layers,
-             config.num_attention_heads, config.head_dim) == (4096, 13568, 185600, 40, 32, 128))
+        and runtime.attention == "flash_attention_2")
     checkpoint, mlp_budget, attention_budget = runtime.checkpoint, 0, 0
     tile = 4096 if rows >= 32768 else 0
     if calibrated:
@@ -38,9 +36,9 @@ def execution_policy(config, runtime, rows, longest, *, cuda, offload, quantized
             state_size = torch.empty((), dtype=runtime.train_dtype).element_size()
             # Reserve gradients and both Adam moments even before their first
             # allocation. Resident layers also retain norm/projection inputs,
-            # FA2 tensors and MQA keys/values outside the optional MLP cache.
+            # FA2 tensors and keys/values outside the optional MLP cache.
             state = 3*config.parameter_counts(runtime.rank)[1]*state_size
-            kv = 2*config.num_key_value_heads*config.head_dim
+            kv = 2*config.kv_size
             resident = rows*((6*config.hidden_size+kv)*size+8)*config.num_hidden_layers
             def workspace(chunk):
                 chunk = chunk if runtime.mlp_tile is None else runtime.mlp_tile

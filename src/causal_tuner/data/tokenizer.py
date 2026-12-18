@@ -14,7 +14,8 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 MARKER = "\ue000CTGEN:"
 TOKENIZER_PATTERNS = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
-                      "chat_template.json", "chat_template.jinja", "chat_templates/*.jinja")
+                      "vocab.json", "merges.txt", "chat_template.json", "chat_template.jinja",
+                      "chat_templates/*.jinja", "additional_chat_templates/*.jinja")
 
 
 def tokenizer_files(directory):
@@ -62,7 +63,8 @@ class TrainingTokenizer:
         self.special = {k: (v["content"] if isinstance(v, dict) else v) for k, v in special.items()
                         if k.endswith("_token") and (isinstance(v, str) or isinstance(v, dict))}
         self.template = config.get("chat_template") or read("chat_template.json") or None
-        files = {p.stem: p.read_text(encoding="utf-8") for p in sorted((directory/"chat_templates").glob("*.jinja"))}
+        files = {p.stem: p.read_text(encoding="utf-8") for folder in ("chat_templates", "additional_chat_templates")
+                 for p in sorted((directory/folder).glob("*.jinja"))}
         if (directory/"chat_template.jinja").exists():
             files["default"] = (directory/"chat_template.jinja").read_text(encoding="utf-8")
         if files:
@@ -83,6 +85,19 @@ class TrainingTokenizer:
 
     def get_vocab(self):
         return self.backend.get_vocab()
+
+    def validate(self, config):
+        """Return the usable ID range, excluding the weight tables' padding rows."""
+        vocab = self.get_vocab()
+        ids = set(vocab.values())
+        if not ids or len(ids) != len(vocab) or min(ids) != 0 or max(ids) != len(ids)-1:
+            raise ValueError("Tokenizer IDs must be contiguous starting at zero")
+        if len(vocab) > config.vocab_size:
+            raise ValueError("Tokenizer vocabulary exceeds the model embedding table")
+        if (self.pad_token_id != config.pad_token_id or self.eos_token_id not in config.eos_ids
+                or not ids.issuperset(config.eos_ids)):
+            raise ValueError("Tokenizer pad/EOS IDs must agree with the model configuration")
+        return len(vocab)
 
     def decode(self, ids):
         return self.backend.decode(list(map(int, ids)), skip_special_tokens=False)

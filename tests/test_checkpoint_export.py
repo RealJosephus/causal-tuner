@@ -13,7 +13,7 @@ from safetensors.torch import load_file
 
 from conftest import batch
 from test_hub_storage import hub
-from causal_tuner.checkpointing.io import (copy_tokenizer, export_hf, read_manifest, restore_checkpoint,
+from causal_tuner.checkpointing.io import (export_hf, read_manifest, restore_checkpoint,
                                           save_checkpoint, latest_checkpoint)
 from causal_tuner.checkpointing.huggingface import base_identity, load_weights
 from causal_tuner.export import parser, run
@@ -26,15 +26,15 @@ from causal_tuner.training.engine import Trainer, make_optimizer
 def saved_run(tmp_path, args, tiny_config, tokenizer):
     assets = tmp_path/"base"
     base = CausalLM(tiny_config, Runtime(rank=0, base_dtype=torch.float32, compute_dtype=torch.float32, attention="vanilla"))
-    export_hf(base, assets, {"model_type": "fixture"})
-    copy_tokenizer(tmp_path/"tokenizer", assets)
+    export_hf(base, assets, {}, tokenizer_directory=tmp_path/"tokenizer")
+    (assets/"generation_config.json").write_text(json.dumps({"suppress_tokens": list(range(11, tiny_config.vocab_size))}))
     args.repo_id, args.dataset_name = str(assets), "unavailable-training-data"
     args.max_steps, args.save_optimizer_state, args.use_wandb = 3, True, True
     model = CausalLM(tiny_config, runtime_from_args(args), device="meta")
     load_weights(model, assets, device="cpu")
     optimizer = make_optimizer(model, args)
     Trainer(model, optimizer, args, device="cpu").update([batch([[2, 3, 4]])], step=0, total_steps=3)
-    signature = {"base": base_identity(assets), "data": "unavailable", "implementation": "original-source",
+    signature = {"base": base_identity(assets), "data": "unavailable",
                  "arguments": {k: v for k, v in vars(args).items() if k not in {"token", "frozen_components"}}}
     options = dict(step=1, cursor={"epoch": 0, "batch": 1, "micro_step": 1, "source_examples": 1},
                    signature=signature, scheduler={"step": 1, "complete": False,
@@ -45,6 +45,8 @@ def saved_run(tmp_path, args, tiny_config, tokenizer):
 
 
 def verify_export(directory, kind, model, tiny_config):
+    generation = json.loads((directory/"generation_config.json").read_text())
+    assert generation["suppress_tokens"] == list(range(11, tiny_config.vocab_size))
     if kind == "adapter":
         actual = load_file(directory/"adapter_model.safetensors")
         for name, value in model.named_parameters():
@@ -55,9 +57,15 @@ def verify_export(directory, kind, model, tiny_config):
     else:
         assert [path.name for path in directory.glob("*.safetensors")] == ["model.safetensors"]
         assert not (directory/"model.safetensors.index.json").exists()
-        merged = CausalLM(tiny_config, Runtime(rank=0, base_dtype=torch.float32, compute_dtype=torch.float32,
-                                              attention="vanilla"), device="meta")
+        from causal_tuner.modeling.config import ModelConfig
+        metadata = json.loads((directory/"config.json").read_text())
+        assert metadata["model_type"] == "qwen2" and metadata["architectures"] == ["Qwen2ForCausalLM"]
+        assert metadata["rope_parameters"] == tiny_config.to_dict()["rope_parameters"]
+        assert "rope_theta" not in metadata and "partial_rotary_factor" not in metadata
+        merged = CausalLM(ModelConfig.from_dict(metadata), Runtime(rank=0, base_dtype=torch.float32,
+                          compute_dtype=torch.float32, attention="vanilla"), device="meta")
         load_weights(merged, directory, device="cpu")
+        torch.testing.assert_close(merged.lm_head.weight, model.lm_head.weight, rtol=0, atol=0)
         torch.testing.assert_close(merged(batch([[2, 3, 4]])), model(batch([[2, 3, 4]])), rtol=2e-5, atol=2e-5)
     assert (directory/"tokenizer.json").is_file()
 
@@ -83,7 +91,7 @@ def test_local_incomplete_export_then_exact_continuation(saved_run, tmp_path, ar
         assert run(export_args) == destination
     verify_export(destination, kind, model, tiny_config)
     assert {p.name: p.read_bytes() for p in checkpoint.iterdir()} == before
-    signature = {key: value for key, value in options["signature"].items() if key != "implementation"}
+    signature = options["signature"]
     found = latest_checkpoint(tmp_path/"training", signature)
     assert found[1]["scheduler"]["complete"] is False
     assert found[1]["tracking"] == options["tracking"]

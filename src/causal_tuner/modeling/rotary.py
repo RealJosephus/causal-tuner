@@ -1,11 +1,13 @@
-"""Partial GPT-J RoPE evaluated only at the requested logical positions."""
+"""Qwen2 proportional RoPE, storing only the active frequencies."""
 
 import torch
 
 
 def rotary_values(positions, config, dtype):
     channel = torch.arange(0, config.rotary_dim, 2, device=positions.device, dtype=torch.float32)
-    inverse = 1.0 / (config.rope_theta ** (channel / config.rotary_dim))
+    inverse = 1.0 / (config.rope_theta ** (channel / config.head_dim))
+    if config.rope_factor != 1.0:
+        inverse.div_(config.rope_factor)
     if positions.is_cuda:
         from ..kernels.core_cuda import position_values
         return position_values(positions, inverse, dtype)
@@ -17,8 +19,9 @@ def rotate(x, cosine, sine):
     if x.is_cuda:
         from ..kernels.core_cuda import PartialRoPE
         return PartialRoPE.apply(x, cosine.contiguous(), sine.contiguous())
-    size = cosine.shape[-1] * 2
+    pairs = cosine.shape[-1]
     cosine, sine = cosine.unsqueeze(-2), sine.unsqueeze(-2)
-    even, odd = x[..., :size:2], x[..., 1:size:2]
-    paired = torch.stack((even*cosine - odd*sine, odd*cosine + even*sine), dim=-1)
-    return torch.cat((paired.flatten(-2), x[..., size:]), dim=-1)
+    left, right = x.chunk(2, dim=-1)
+    a, b = left[..., :pairs], right[..., :pairs]
+    return torch.cat((a*cosine - b*sine, left[..., pairs:],
+                      b*cosine + a*sine, right[..., pairs:]), dim=-1)

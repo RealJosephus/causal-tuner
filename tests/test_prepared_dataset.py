@@ -35,20 +35,16 @@ def equal_batches(left, right):
                 assert a[key] == b[key]
 
 
-@pytest.mark.parametrize("packing,version", [(False, 2), (True, 3)])
+@pytest.mark.parametrize("packing", [False, True])
 @pytest.mark.parametrize("epochs,batch_size,accumulation", [(1., 1, 1), (.5, 2, 3), (2.25, 2, 2)])
 def test_prepared_epoch_plan_uses_metadata_without_reading_tokens(tmp_path, args, tokenizer, monkeypatch,
-                                                               packing, version, epochs, batch_size, accumulation):
+                                                               packing, epochs, batch_size, accumulation):
     import math
     from causal_tuner.train import training_plan
     source_args(tmp_path, args, [{"text": text} for text in
                                 ("one", "one two", "", "one two three", "three two", "one three", "two three")])
     args.packing = packing
-    directory = prepare_dataset(args, tokenizer, 97)
-    manifest_path = directory/"manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["version"] = version
-    manifest_path.write_text(json.dumps(manifest))
+    prepare_dataset(args, tokenizer, 97)
     current = prepared_args(args)
     current.shuffle, current.streaming_shuffle_buffer = True, 2
     current.num_train_epochs, current.total_batch_size = epochs, batch_size
@@ -159,7 +155,7 @@ def test_native_dataset_replay_without_tokenizing_twice(tmp_path, args, tokenize
     monkeypatch.setattr(tokenizer, "encode", lambda *a, **k: pytest.fail("Prepared input must not tokenize"))
     current = prepared_args(args)
     actual = list(DataPipeline(current, tokenizer, 97).batches())
-    # Packing counts stored rows as its source units, as in the former format.
+    # Packing counts stored rows as its source units.
     for a, b in zip(expected, actual):
         a["_source_count"] = b["_source_count"]
     equal_batches(expected, actual)
@@ -171,8 +167,7 @@ def test_native_dataset_replay_without_tokenizing_twice(tmp_path, args, tokenize
         equal_batches(all_batches[1:], list(DataPipeline(current, tokenizer, 97).batches(epoch, skip=1)))
 
 
-@pytest.mark.parametrize("version", [2, 3])
-def test_optional_fields_gaps_and_large_positions_survive_native_storage(tmp_path, args, tokenizer, monkeypatch, version):
+def test_optional_fields_gaps_and_large_positions_survive_native_storage(tmp_path, args, tokenizer, monkeypatch):
     from datasets import load_from_disk
     source_args(tmp_path, args, [{"text": "one two"}])
     rows = [dict(input_ids=[2, 3, 4, 5, 6], attention_mask=[1, 1, 0, 1, 1],
@@ -193,10 +188,6 @@ def test_optional_fields_gaps_and_large_positions_survive_native_storage(tmp_pat
     before = list(DataPipeline(args, tokenizer, 97).batches())
     directory = prepare_dataset(args, tokenizer, 97)
     assert list(load_from_disk(str(directory))) == normalized
-    manifest_path = directory/"manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["version"] = version
-    manifest_path.write_text(json.dumps(manifest))
     equal_batches(before, list(DataPipeline(prepared_args(args), tokenizer, 97).batches()))
 
 

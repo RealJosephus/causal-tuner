@@ -82,24 +82,23 @@ def run(args):
     torch.backends.cudnn.allow_tf32 = False
     assets = resolve_assets(args.repo_id, args.revision, args.token, weights=False,
                              initial_delay=args.hf_retry_initial_delay, max_delay=args.hf_retry_max_delay)
-    metadata = json.loads((assets/"config.json").read_text())
+    metadata = json.loads((assets/"config.json").read_text(encoding="utf-8"))
     config = ModelConfig.from_dict(metadata)
-    budget = guard_device(args, device)
-    from .kernels.probe import probe_backends
-    probe_backends(args, device)
-    assets = resolve_assets(args.repo_id, args.revision if Path(args.repo_id).is_dir() else assets.name, args.token, weights=True,
-                            initial_delay=args.hf_retry_initial_delay, max_delay=args.hf_retry_max_delay)
     processor = (resolve_assets(args.processor_repo_id or args.repo_id, args.processor_revision,
                                 args.token, weights=False, initial_delay=args.hf_retry_initial_delay,
                                 max_delay=args.hf_retry_max_delay)
                  if args.processor_repo_id or args.processor_revision else assets)
     tokenizer = TrainingTokenizer(processor)
+    token_count = tokenizer.validate(config)
+    budget = guard_device(args, device)
+    from .kernels.probe import probe_backends
+    probe_backends(args, device, config)
+    assets = resolve_assets(args.repo_id, args.revision if Path(args.repo_id).is_dir() else assets.name, args.token, weights=True,
+                            initial_delay=args.hf_retry_initial_delay, max_delay=args.hf_retry_max_delay)
     export_source = {"base_revision": None if Path(args.repo_id).is_dir() else assets.name,
                      "processor_revision": None if Path(args.processor_repo_id or args.repo_id).is_dir() else processor.name,
                      "tokenizer": tokenizer.signature}
-    if max(tokenizer.get_vocab().values()) >= config.vocab_size:
-        raise ValueError("Tokenizer vocabulary exceeds the model embedding table")
-    pipeline = DataPipeline(args, tokenizer, config.vocab_size)
+    pipeline = DataPipeline(args, tokenizer, token_count)
     signature_args = {k: v for k, v in vars(args).items() if k not in {
         "token", "output_dir", "logging_steps", "save_steps", "save_total_limit", "save_optimizer_state",
         "use_wandb", "wandb_entity", "wandb_project", "wandb_run_name", "track_memory", "frozen_components", "stop_after_updates",
@@ -261,10 +260,10 @@ def run(args):
                 destination = Path(directory)/f"{kind}-{step:08d}"
                 if not destination.exists():
                     if args.lora_save_adapter_only:
-                        export_adapter(model, destination, base_identity=args.repo_id,
+                        export_adapter(model, destination, base_identity=args.repo_id, base_directory=assets,
                                        host_budget=args.host_memory_budget_gib*GIB, tokenizer_directory=processor)
                     else:
-                        export_hf(model, destination, metadata, host_budget=args.host_memory_budget_gib*GIB,
+                        export_hf(model, destination, metadata, base_directory=assets, host_budget=args.host_memory_budget_gib*GIB,
                                   tokenizer_directory=processor)
                 if remote:
                     print(json.dumps({"phase": "export_uploaded", "location": remote.publish_export(

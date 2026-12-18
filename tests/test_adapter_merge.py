@@ -13,7 +13,7 @@ from safetensors.torch import load_file, save_file
 
 from conftest import batch
 from causal_tuner.checkpointing.huggingface import load_weights
-from causal_tuner.checkpointing.io import copy_tokenizer, export_adapter, export_hf
+from causal_tuner.checkpointing.io import export_adapter, export_hf
 from causal_tuner.data.tokenizer import TrainingTokenizer
 from causal_tuner.merge import main, parser, run
 from causal_tuner.modeling.model import CausalLM, Runtime
@@ -25,7 +25,8 @@ def merge_assets(tmp_path, args, tiny_config, tokenizer, request):
     base, adapter = tmp_path/"base", tmp_path/"adapter"
     initial = CausalLM(tiny_config, Runtime(rank=0, base_dtype=torch.float32, compute_dtype=torch.float32,
                                           attention="vanilla"))
-    export_hf(initial, base, {"model_type": "fixture"}, tokenizer_directory=tmp_path/"tokenizer")
+    export_hf(initial, base, {}, tokenizer_directory=tmp_path/"tokenizer")
+    (base/"generation_config.json").write_text(json.dumps({"suppress_tokens": [95, 96]}))
     args.lora_train_embed, args.lora_train_lm_head = getattr(request, "param", (True, True))
     model = CausalLM(tiny_config, runtime_from_args(args), device="meta")
     load_weights(model, base, device="cpu")
@@ -78,6 +79,7 @@ def test_merge_matches_adapter_inference_and_preserves_sources(merge_assets, tmp
     torch.testing.assert_close(merged.model.embed_tokens.weight, model.model.embed_tokens.weight, rtol=0, atol=0)
     torch.testing.assert_close(merged.lm_head.weight, model.lm_head.weight, rtol=0, atol=0)
     assert TrainingTokenizer(destination).signature == TrainingTokenizer(adapter).signature
+    assert (destination/"generation_config.json").read_bytes() == (base/"generation_config.json").read_bytes()
     assert json.loads((destination/"export_provenance.json").read_text()) == {"merged": True, "base": "unquantized"}
     assert all(path.read_bytes() == content for path, content in before.items())
 
@@ -97,7 +99,6 @@ def test_base_override_output_dtype_and_base_tokenizer_fallback(merge_assets, tm
     actual = load_file(destination/"model.safetensors")[name]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert actual.dtype == torch.bfloat16
-    assert json.loads((destination/"config.json").read_text())["torch_dtype"] == "bfloat16"
     assert json.loads((destination/"config.json").read_text())["dtype"] == "bfloat16"
     assert TrainingTokenizer(destination).signature == TrainingTokenizer(base).signature
 
@@ -121,7 +122,7 @@ def test_remote_adapter_and_base_pin_separate_revisions(merge_assets, tmp_path, 
     assert requests == [("owner/adapter", "adapter-tag"), ("owner/base", "base-tag")]
     assert [call["revision"] for call in downloads] == ["adapter-sha", "base-sha"]
     assert {"adapter_config.json", "adapter_model.safetensors", "tokenizer.json"} <= set(downloads[0]["allow_patterns"])
-    assert "config.json" in downloads[1]["allow_patterns"]
+    assert {"config.json", "generation_config.json"} <= set(downloads[1]["allow_patterns"])
     assert (destination/"config.json").is_file()
 
 

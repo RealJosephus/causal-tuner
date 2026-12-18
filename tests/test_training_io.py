@@ -106,7 +106,7 @@ def test_atomic_checkpoint_exact_resume_and_hf_merge(tmp_path, args, tiny_config
         torch.testing.assert_close(p, q, rtol=0, atol=0)
     with pytest.raises(ValueError, match="compatible"):
         latest_checkpoint(tmp_path, {"different": True})
-    export_hf(model, tmp_path/"merged", {"model_type": "fixture"})
+    export_hf(model, tmp_path/"merged", {})
     full = CausalLM(tiny_config, Runtime(rank=0, base_dtype=torch.float32, compute_dtype=torch.float32, attention="vanilla"), device="meta")
     load_weights(full, tmp_path/"merged", device="cpu")
     torch.testing.assert_close(full(data), model(data), rtol=2e-5, atol=2e-5)
@@ -196,12 +196,13 @@ def test_short_schedule_and_absolute_end_rate(args, scheduler):
 def test_checkpoint_matches_current_fields_without_rewriting_saved_metadata(tmp_path, args, tiny_config, field):
     model = CausalLM(tiny_config, runtime_from_args(args))
     signature = {"base": "same-base", "data": "same-data", "arguments": {"batch": 1}, "runtime": {"torch": "same"}}
-    saved = {**signature, "implementation": "unused-source-metadata"}
-    path = save_checkpoint(tmp_path, model, None, step=1, cursor={}, signature=saved, scheduler={"complete": True})
+    path = save_checkpoint(tmp_path, model, None, step=1, cursor={}, signature=signature, scheduler={"complete": True})
     before = (path/"manifest.json").read_bytes()
     assert latest_checkpoint(tmp_path, signature)[0] == path
     assert (path/"manifest.json").read_bytes() == before
     with pytest.raises(ValueError, match="No compatible checkpoint"):
         latest_checkpoint(tmp_path, {**signature, field: "changed"})
+    with pytest.raises(ValueError, match="No compatible checkpoint"):
+        latest_checkpoint(tmp_path, {k: v for k, v in signature.items() if k != field})
 
 

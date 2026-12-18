@@ -1,0 +1,22 @@
+{
+  "model_type": "qwen2",
+  "architectures": ["Qwen2ForCausalLM"],
+  "hidden_size": 32,
+  "intermediate_size": 68,
+  "num_hidden_layers": 2,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 1,
+  "head_dim": 8,
+  "max_position_embeddings": 4194304,
+  "vocab_size": 97,
+  "pad_token_id": 1,
+  "eos_token_id": 2,
+  "rms_norm_eps": 1e-6,
+  "initializer_range": 0.02,
+  "tie_word_embeddings": false,
+  "rope_parameters": {
+    "rope_type": "proportional",
+    "rope_theta": 10000.0,
+    "partial_rotary_factor": 0.5
+  }
+}

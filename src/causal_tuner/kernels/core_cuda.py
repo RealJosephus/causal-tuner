@@ -1,4 +1,4 @@
-"""Row-wise normalization and adjacent-pair RoPE without full FP32 activations."""
+"""Row-wise normalization and split-half RoPE without full FP32 activations."""
 
 import torch
 import triton
@@ -131,15 +131,15 @@ class RMS(torch.autograd.Function):
 
 
 @triton.jit
-def _rotate_pair(even, odd, cosine, sine, INVERSE: tl.constexpr):
+def _rotate_pair(left, right, cosine, sine, INVERSE: tl.constexpr):
     # Launches disable contraction so each activation-dtype product rounds before addition.
     if INVERSE:
         sine = -sine
-    ec = (even.to(tl.float32)*cosine).to(even.dtype).to(tl.float32)
-    os = (odd.to(tl.float32)*sine).to(even.dtype).to(tl.float32)
-    oc = (odd.to(tl.float32)*cosine).to(even.dtype).to(tl.float32)
-    es = (even.to(tl.float32)*sine).to(even.dtype).to(tl.float32)
-    return ec-os, oc+es
+    lc = (left.to(tl.float32)*cosine).to(left.dtype).to(tl.float32)
+    rs = (right.to(tl.float32)*sine).to(left.dtype).to(tl.float32)
+    rc = (right.to(tl.float32)*cosine).to(left.dtype).to(tl.float32)
+    ls = (left.to(tl.float32)*sine).to(left.dtype).to(tl.float32)
+    return lc-rs, rc+ls
 
 
 @triton.jit
@@ -149,55 +149,54 @@ def _rope(X, C, S, Y, TOTAL: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexp
     pairs = tl.program_id(0).to(coordinate_type)*BLOCK+tl.arange(0, BLOCK)
     channel = pairs % (DIM//2)
     token = pairs//(HEADS*DIM//2)
-    offsets = pairs
-    if TOTAL+2*BLOCK > 2**31:
-        offsets = offsets.to(tl.int64)
-    offsets *= 2
+    # Each head has DIM//2 physical pairs, including the inactive channels.
+    address_type: tl.constexpr = tl.int64 if TOTAL+2*BLOCK > 2**31 else tl.int32
+    offsets = (pairs//(DIM//2)).to(address_type)*DIM+channel
     valid = pairs < TOTAL//2
     rotated = channel < ROTARY//2
-    even, odd = tl.load(X+offsets, valid, 0), tl.load(X+offsets+1, valid, 0)
+    left, right = tl.load(X+offsets, valid, 0), tl.load(X+offsets+DIM//2, valid, 0)
     cosine = tl.load(C+token*(ROTARY//2)+channel, valid & rotated, 0).to(tl.float32)
     sine = tl.load(S+token*(ROTARY//2)+channel, valid & rotated, 0).to(tl.float32)
-    first, second = _rotate_pair(even, odd, cosine, sine, INVERSE)
-    tl.store(Y+offsets, tl.where(rotated, first, even.to(tl.float32)), valid)
-    tl.store(Y+offsets+1, tl.where(rotated, second, odd.to(tl.float32)), valid)
+    first, second = _rotate_pair(left, right, cosine, sine, INVERSE)
+    tl.store(Y+offsets, tl.where(rotated, first, left.to(tl.float32)), valid)
+    tl.store(Y+offsets+DIM//2, tl.where(rotated, second, right.to(tl.float32)), valid)
 
 
 @triton.jit
 def _owned_qk_rope(Q, K, C, S, ROWS: tl.constexpr, Q_HEADS: tl.constexpr, K_HEADS: tl.constexpr,
-                   DIM: tl.constexpr, HALF: tl.constexpr, BLOCK: tl.constexpr):
-    coordinate_type: tl.constexpr = tl.int64 if ROWS*HALF+BLOCK > 2**31 else tl.int32
+                   DIM: tl.constexpr, ACTIVE: tl.constexpr, BLOCK: tl.constexpr):
+    coordinate_type: tl.constexpr = tl.int64 if ROWS*ACTIVE+BLOCK > 2**31 else tl.int32
     heads: tl.constexpr = Q_HEADS if Q_HEADS >= K_HEADS else K_HEADS
     pairs = (tl.program_id(0)//heads).to(coordinate_type)*BLOCK+tl.arange(0, BLOCK)
     head = tl.program_id(0) % heads
-    token, channel = pairs//HALF, pairs % HALF
-    valid = pairs < ROWS*HALF
+    token, channel = pairs//ACTIVE, pairs % ACTIVE
+    valid = pairs < ROWS*ACTIVE
     cosine = tl.load(C+pairs, valid, 0).to(tl.float32)
     sine = tl.load(S+pairs, valid, 0).to(tl.float32)
     # Keep logical divisions narrow; widen only the final storage addresses.
-    address_type: tl.constexpr = tl.int64 if (ROWS+BLOCK//HALF)*heads*DIM > 2**31 else coordinate_type
+    address_type: tl.constexpr = tl.int64 if (ROWS+BLOCK//ACTIVE)*heads*DIM > 2**31 else coordinate_type
     token = token.to(address_type)
     if head < Q_HEADS:
-        offset = (token*Q_HEADS+head)*DIM+2*channel
-        first, second = _rotate_pair(tl.load(Q+offset, valid, 0), tl.load(Q+offset+1, valid, 0), cosine, sine, False)
+        offset = (token*Q_HEADS+head)*DIM+channel
+        first, second = _rotate_pair(tl.load(Q+offset, valid, 0), tl.load(Q+offset+DIM//2, valid, 0), cosine, sine, False)
         tl.store(Q+offset, first, valid)
-        tl.store(Q+offset+1, second, valid)
+        tl.store(Q+offset+DIM//2, second, valid)
     if head < K_HEADS:
-        offset = (token*K_HEADS+head)*DIM+2*channel
-        first, second = _rotate_pair(tl.load(K+offset, valid, 0), tl.load(K+offset+1, valid, 0), cosine, sine, False)
+        offset = (token*K_HEADS+head)*DIM+channel
+        first, second = _rotate_pair(tl.load(K+offset, valid, 0), tl.load(K+offset+DIM//2, valid, 0), cosine, sine, False)
         tl.store(K+offset, first, valid)
-        tl.store(K+offset+1, second, valid)
+        tl.store(K+offset+DIM//2, second, valid)
 
 
 def rotate_owned_qk(query, key, cosine, sine, head_dim):
     """Rotate newly allocated projection outputs before exposing them to autograd."""
-    rows, half = query.numel()//query.shape[-1], cosine.shape[-1]
+    rows, active = query.numel()//query.shape[-1], cosine.shape[-1]
     q_heads, k_heads = query.shape[-1]//head_dim, key.shape[-1]//head_dim
     # Flatten the grid to avoid CUDA's 65,535 limit on its second dimension.
     # Adjacent heads still share positions and the small trigonometric tile.
-    launch(_owned_qk_rope, (max(q_heads, k_heads)*triton.cdiv(rows*half, 256),),
+    launch(_owned_qk_rope, (max(q_heads, k_heads)*triton.cdiv(rows*active, 256),),
         query, key, cosine, sine, ROWS=rows, Q_HEADS=q_heads, K_HEADS=k_heads,
-        DIM=head_dim, HALF=half, BLOCK=256, enable_fp_fusion=False)
+        DIM=head_dim, ACTIVE=active, BLOCK=256, enable_fp_fusion=False)
 
 
 def inverse_rope_tile(grad, cosine, sine, head_dim, output):

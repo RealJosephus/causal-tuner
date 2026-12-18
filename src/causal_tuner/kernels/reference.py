@@ -9,11 +9,13 @@ from .loss import row_count
 
 
 def _masked_attention(q, k, v, mask):
-    score = torch.einsum("bqhd,bkd->bhqk", q.float(), k[:, :, 0].float()) / q.shape[-1]**0.5
+    groups = (k.shape[2], q.shape[2] // k.shape[2])
+    score = torch.einsum("bqhgd,bkhd->bhgqk", q.float().unflatten(2, groups), k.float())
+    score = score.flatten(1, 2) / q.shape[-1]**0.5
     score = score.masked_fill(~mask, -torch.inf)
     score = torch.where(mask.any(-1, keepdim=True), score, 0)
     probs = torch.softmax(score, -1) * mask
-    return torch.einsum("bhqk,bkd->bqhd", probs, v[:, :, 0].float()).to(q.dtype)
+    return torch.einsum("bhgqk,bkhd->bqhgd", probs.unflatten(1, groups), v.float()).flatten(2, 3).to(q.dtype)
 
 
 def dense_attention(q, k, v, segments, attention_end=None):
