@@ -117,8 +117,10 @@ def test_full_training_norms_preserve_nested_offload_gradients(tiny_config, args
 @pytest.mark.parametrize("alias", [False, True])
 def test_owned_residual_preserves_inputs_and_repeated_gradients(tiny_config, kind, alias):
     from causal_tuner.kernels.linear import project_group
-    module = Projection(32, 32, rank=4, device="cuda") if kind == "linear" else MLP(tiny_config, Runtime(rank=4, mlp_tile=5), "cuda")
-    x = torch.randn(2, 7, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    width = tiny_config.hidden_size
+    module = (Projection(width, width, rank=4, initializer_range=tiny_config.initializer_range, device="cuda")
+              if kind == "linear" else MLP(tiny_config, Runtime(rank=4, mlp_tile=5), "cuda"))
+    x = torch.randn(2, 7, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     residual = x if alias else torch.randn_like(x, requires_grad=True)
     saved_x, saved_residual = x.detach().clone(), residual.detach().clone()
     def forward(residual):
@@ -139,13 +141,14 @@ def test_owned_residual_preserves_inputs_and_repeated_gradients(tiny_config, kin
     torch.testing.assert_close(signal, original_signal, rtol=0, atol=0)
 
 
-def test_projection_backward_omits_unused_nf4_base(monkeypatch):
+def test_projection_backward_omits_unused_nf4_base(monkeypatch, tiny_config):
     pytest.importorskip("bitsandbytes")
     import causal_tuner.kernels.linear as kernel
-    module = Projection(32, 32, rank=4, device="cuda")
+    module = Projection(tiny_config.hidden_size, tiny_config.q_size, rank=4, device="cuda",
+                        initializer_range=tiny_config.initializer_range)
     module.install_nf4(module.weight.detach().clone(), "cuda")
     torch.nn.init.normal_(module.lora_B, std=.1)
-    x = torch.randn(2, 7, 32, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(2, 7, tiny_config.hidden_size, device="cuda", dtype=torch.bfloat16)
     actual = kernel.project_group((module,), x, 5)[0]
     def forbidden(*args):
         raise AssertionError("Adapter-only backward must not dequantize the frozen base")

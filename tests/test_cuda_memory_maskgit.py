@@ -115,12 +115,12 @@ def test_checkpoint_cpu_offload_forward_backward_and_budget(tiny_config, monkeyp
         torch.testing.assert_close(restored, source, rtol=0, atol=0)
 
 
-def test_nf4_input_gradient_matches_dequantized_base():
+def test_nf4_input_gradient_matches_dequantized_base(tiny_config):
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
     pytest.importorskip("bitsandbytes")
     from causal_tuner.modeling.lora import Projection
-    module = Projection(64, 64, rank=4, base_dtype=torch.bfloat16, compute_dtype=torch.bfloat16, device="cuda")
+    module = Projection(64, 64, rank=4, initializer_range=tiny_config.initializer_range, device="cuda")
     base = module.weight.detach().clone()
     module.install_nf4(base, "cuda")
     x = torch.randn(2, 5, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)

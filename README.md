@@ -8,6 +8,8 @@ Point `--repo-id` at a native `Qwen2ForCausalLM` directory or Hub repository wit
 
 The [configuration loader](src/causal_tuner/modeling/config.py) reads the model dimensions, head counts, context limit, normalization settings, vocabulary size and special token IDs from `config.json`. It expects full attention, Q/K/V biases, a SiLU-gated MLP and independent embedding and output tables. The nested `rope_parameters` object must specify `rope_type: "proportional"`, `rope_theta` and `partial_rotary_factor`. Each active coordinate pairs with its counterpart in the second half of the head. Frequencies use the full head width. The remaining channels in each half pass through unchanged.
 
+Both ordinary and QAT updates use `num_attention_heads × head_dim` for the query width and `num_key_value_heads × head_dim` for the key and value widths. The query width can differ from `hidden_size`. Fresh base projections, embeddings and output weights use `initializer_range`. Loading a checkpoint replaces these weights with the stored tensors.
+
 Use the model's tokenizer for preparation and training. Its IDs must be contiguous and its pad and EOS settings must match the model. The weight tables can contain additional padding rows. Training examples can only reference tokenizer IDs, while the output projection retains the full configured vocabulary width. Exports preserve the base `generation_config.json` when supplied, including suppression of unused rows.
 
 ## Installation
@@ -118,7 +120,7 @@ Epoch-based streaming reads to EOF without a counting pass and requires an integ
 
 ## Execution and memory
 
-CUDA attention uses FlashAttention 2 with native MQA and packed-sequence layouts. Projections and MLPs use LoRA backward operators, SwiGLU, and bounded workspaces. The fused projection loss processes supervised rows in tiles. RMSNorm, RoPE, and NF4 decoding use CUDA kernels. CPU and `vanilla` attention paths provide small-model reference implementations; CUDA execution does not silently fall back to them.
+CUDA attention uses FlashAttention 2 with the configured query and KV head counts and supports packed sequences. Projections and MLPs use LoRA backward operators, SwiGLU, and bounded workspaces. The fused projection loss processes supervised rows in tiles. RMSNorm, RoPE, and NF4 decoding use CUDA kernels. CPU and `vanilla` attention paths provide small-model reference implementations. CUDA execution does not silently fall back to them.
 
 `--gradient-checkpointing auto` selects activation retention, caching, and checkpointing from the model configuration and the tokens in each execution pack. The automatic cache policy applies to rank-256 LoRA, frozen tables, unquantized BF16 base/compute, FP32 trainable state, FlashAttention 2, and single-layer checkpoint groups. It uses the configured layer dimensions and the available device memory to limit its cache budgets. Other configurations use checkpointing. The selection rules are defined in [execution.py](src/causal_tuner/training/execution.py).
 

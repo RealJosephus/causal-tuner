@@ -42,6 +42,19 @@ def test_automatic_cache_leaves_room_for_other_activations_and_adam(full_config)
     assert choose(131072, 0).attention_cache_bytes == 0
 
 
+def test_cache_budget_tracks_query_width_independently_of_hidden_size(full_config):
+    runtime = Runtime(adaptive=True)
+    def budget(config):
+        # Give both shapes the same free space after gradients and Adam state.
+        state = 3*config.parameter_counts(runtime.rank)[1]*torch.finfo(runtime.train_dtype).bits//8
+        plan = execution_policy(config, runtime, 8192, 8192, cuda=True, offload=True, quantized=False,
+                                available_bytes=state+30*GIB)
+        assert not plan.checkpoint
+        return plan.mlp_cache_bytes
+    wider = replace(full_config, num_attention_heads=2*full_config.num_attention_heads)
+    assert 0 < budget(wider) < budget(full_config)
+
+
 def test_policy_respects_explicit_controls_and_unsupported_configurations(full_config):
     runtime = Runtime(adaptive=True)
     def choose(r=runtime, **extra):

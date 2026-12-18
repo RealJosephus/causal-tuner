@@ -7,7 +7,7 @@ from torch.nn import functional as F
 
 
 class Projection(nn.Module):
-    def __init__(self, inputs, outputs, *, bias=False, rank=0, base_dtype=torch.bfloat16,
+    def __init__(self, inputs, outputs, *, initializer_range, bias=False, rank=0, base_dtype=torch.bfloat16,
                  train_dtype=torch.float32, compute_dtype=torch.bfloat16, device=None, role=None):
         super().__init__()
         self.base_dtype, self.compute_dtype, self.rank = base_dtype, compute_dtype, rank
@@ -21,7 +21,7 @@ class Projection(nn.Module):
             self.lora_A = nn.Parameter(torch.empty(rank, inputs, dtype=train_dtype, device=device))
             self.lora_B = nn.Parameter(torch.zeros(outputs, rank, dtype=train_dtype, device=device))
             nn.init.uniform_(self.lora_A, -math.sqrt(6/inputs), math.sqrt(6/inputs))
-        nn.init.normal_(self.weight, std=0.02)
+        nn.init.normal_(self.weight, std=initializer_range)
 
     def forward(self, x, *, qat=None):
         if qat is not None:

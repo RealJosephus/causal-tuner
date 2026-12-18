@@ -1,6 +1,7 @@
 """Check actual QAT numerics, LoRA-only optimizer steps and continuation."""
 
 import copy
+from dataclasses import replace
 import random
 
 import pytest
@@ -39,17 +40,18 @@ def test_cli_and_reproducible_profile_draws():
     assert {p.layout_seed is None for p in active if p.weight == "q4_k"} == {True, False}
 
 
-def test_mixed_tensor_allocations_follow_the_profile(tiny_config):
-    layer = CausalLM(tiny_config, Runtime(rank=2, attention="vanilla")).model.layers[0]
+def test_mixed_tensor_allocations_follow_the_profile(full_config):
+    layer = CausalLM(full_config, Runtime(rank=2, attention="vanilla"), device="meta").model.layers[0]
+    count = full_config.num_hidden_layers
     roles = {module.role for module in layer.modules() if isinstance(module, Projection)}
     assert roles == {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
     fixed = QATProfile("q4_k", "q8_k", "none")
-    assert fixed.for_layer(0, 40).formats_for("v_proj") == ("q6_k", "q8_k")
-    assert fixed.for_layer(0, 40).formats_for("q_proj") == ("q4_k", "q8_k")
-    assert fixed.for_layer(5, 40).formats_for("down_proj") == ("q4_k", "q8_k")
+    assert fixed.for_layer(0, count).formats_for("v_proj") == ("q6_k", "q8_k")
+    assert fixed.for_layer(0, count).formats_for("q_proj") == ("q4_k", "q8_k")
+    assert fixed.for_layer(count//8, count).formats_for("down_proj") == ("q4_k", "q8_k")
     mixed = QATProfile("q4_k", "q8_k", "none", layout_seed=63)
     def allocations():
-        return [[mixed.for_layer(i, 40).formats_for(role) for role in sorted(roles)] for i in range(40)]
+        return [[mixed.for_layer(i, count).formats_for(role) for role in sorted(roles)] for i in range(count)]
     first = allocations()
     assert first == allocations()
     assert set(pair for layer_formats in first for pair in layer_formats) == {
@@ -83,14 +85,18 @@ def test_cache_profile_reaches_attention_after_rope(tiny_config, monkeypatch, kv
         captured.append((q, k, v))
         return reference(q, k, v, *args)
     monkeypatch.setattr(modeling, "dense_reference", capture)
-    module = Attention(tiny_config, Runtime(rank=4, attention="vanilla", compute_dtype=torch.float32), "cpu")
-    x = torch.randn(1, 4, tiny_config.hidden_size)
+    cfg = replace(tiny_config, hidden_size=48, num_attention_heads=6, num_key_value_heads=2,
+                  head_dim=12, partial_rotary_factor=.75)
+    module = Attention(cfg, Runtime(rank=3, attention="vanilla", compute_dtype=torch.float32), "cpu")
+    x = torch.randn(1, 4, cfg.hidden_size)
     positions = torch.tensor([[0, 7, 61, 85]])
-    cosine, sine = rotary_values(positions, tiny_config, x.dtype)
+    cosine, sine = rotary_values(positions, cfg, x.dtype)
     for kind in ("none", kv):
         module(x, cosine, sine, torch.zeros_like(positions), [(0, 0, 4)], None,
                qat=QATProfile("q8_0", "none", kind))
     q, k, v = captured[0]
+    assert q.shape == (*positions.shape, cfg.num_attention_heads, cfg.head_dim)
+    assert k.shape == v.shape == (*positions.shape, cfg.num_key_value_heads, cfg.head_dim)
     actual_q, actual_k, actual_v = captured[1]
     torch.testing.assert_close(actual_q, q, rtol=0, atol=0)
     for actual, original in ((actual_k, k), (actual_v, v)):
@@ -102,11 +108,12 @@ def test_cache_profile_reaches_attention_after_rope(tiny_config, monkeypatch, kv
     not torch.cuda.is_available(), reason="CUDA unavailable"))])
 @pytest.mark.parametrize("weight,activation", [("q4_k", "q8_k"), ("q6_k", "none"), ("nvfp4", "nvfp4"),
                                                ("q8_0", "q8_0"), ("int8", "int8"), ("fp8", "fp8")])
-def test_merged_projection_matches_dense_ste(device, weight, activation):
-    layer = Projection(68, 23, rank=4, bias=True, device=device, compute_dtype=torch.float32)
+def test_merged_projection_matches_dense_ste(device, weight, activation, tiny_config):
+    layer = Projection(tiny_config.intermediate_size, 23, rank=4, bias=True, device=device,
+                       compute_dtype=torch.float32, initializer_range=tiny_config.initializer_range)
     with torch.no_grad():
         layer.lora_B.normal_(std=.12)
-    x = torch.randn(2, 3, 68, device=device, requires_grad=True)
+    x = torch.randn(2, 3, tiny_config.intermediate_size, device=device, requires_grad=True)
     out = layer(x, qat=QATProfile(weight, activation, "none"))
     grad = torch.randn_like(out)
     got = torch.autograd.grad(out, (x, layer.lora_A, layer.lora_B), grad)
@@ -139,10 +146,14 @@ def test_qat_update_with_bf16_flash_attention(tiny_config, args, monkeypatch):
             assert parameter.grad is None
 
 
-def test_extra_update_replays_accumulation_and_preserves_export(args, tiny_config, tmp_path, monkeypatch):
-    runtime = Runtime(rank=4, base_dtype=torch.float32, compute_dtype=torch.float32, attention="vanilla",
+@pytest.mark.parametrize("overrides", [{}, dict(hidden_size=50, intermediate_size=79, num_hidden_layers=3,
+                                               num_attention_heads=6, num_key_value_heads=2, head_dim=12,
+                                               partial_rotary_factor=.75, vocab_size=113)], ids=["mqa", "gqa"])
+def test_extra_update_replays_accumulation_and_preserves_export(args, tiny_config, tmp_path, monkeypatch, overrides):
+    cfg = replace(tiny_config, **overrides)
+    runtime = Runtime(rank=args.lora_rank, base_dtype=torch.float32, compute_dtype=torch.float32, attention="vanilla",
                       train_embed=True, train_head=True, group_size=2, mlp_tile=2, projection_tile=3)
-    model = CausalLM(tiny_config, runtime)
+    model = CausalLM(cfg, runtime)
     ordinary = copy.deepcopy(model)
     args.qat = True
     args.gradient_accumulation_steps = 2
@@ -184,6 +195,10 @@ def test_extra_update_replays_accumulation_and_preserves_export(args, tiny_confi
         torch.testing.assert_close(left, right, rtol=0, atol=0)
     export_hf(model, tmp_path/"merged", {})
     weights = load_file(tmp_path/"merged"/"model.safetensors")
+    assert weights["lm_head.weight"].shape == (cfg.vocab_size, cfg.hidden_size)
+    assert weights["model.layers.0.self_attn.q_proj.weight"].shape == (cfg.q_size, cfg.hidden_size)
+    assert weights["model.layers.0.self_attn.o_proj.weight"].shape == (cfg.hidden_size, cfg.q_size)
+    assert weights["model.layers.0.self_attn.k_proj.weight"].shape == (cfg.kv_size, cfg.hidden_size)
     proj = model.model.layers[0].self_attn.q_proj
     torch.testing.assert_close(weights["model.layers.0.self_attn.q_proj.weight"],
                                proj.weight + proj.lora_B @ proj.lora_A)

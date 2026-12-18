@@ -34,8 +34,8 @@ class ModelConfig:
                     "num_attention_heads", "num_key_value_heads", "head_dim", "max_position_embeddings"):
             if type(getattr(self, key)) is not int or getattr(self, key) <= 0:
                 raise ValueError(f"{key} must be a positive integer")
-        if self.num_attention_heads % self.num_key_value_heads or self.hidden_size != self.num_attention_heads * self.head_dim:
-            raise ValueError("Expected equal KV groups and hidden_size = num_attention_heads * head_dim")
+        if self.num_attention_heads % self.num_key_value_heads:
+            raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
         if (self.head_dim % 2 or type(self.partial_rotary_factor) not in (int, float)
                 or not 0 < self.partial_rotary_factor <= 1 or not self.rotary_dim):
             raise ValueError("Proportional RoPE requires even head_dim and at least one active pair")
@@ -53,6 +53,10 @@ class ModelConfig:
     @property
     def eos_ids(self):
         return tuple(self.eos_token_id) if isinstance(self.eos_token_id, list) else (self.eos_token_id,)
+
+    @property
+    def q_size(self):
+        return self.num_attention_heads * self.head_dim
 
     @property
     def kv_size(self):
@@ -90,10 +94,10 @@ class ModelConfig:
         return {"model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"], **values}
 
     def parameter_counts(self, rank):
-        h, i, kv, v = self.hidden_size, self.intermediate_size, self.kv_size, self.vocab_size
-        decoder = 2*h*h + 2*kv*h + 3*i*h + h + 2*kv + 2*h
-        base = self.num_hidden_layers * decoder + 2*v*h + h
-        adapters = self.num_hidden_layers * rank * (9*h + 3*i + 2*kv)
+        h, i, q, kv = self.hidden_size, self.intermediate_size, self.q_size, self.kv_size
+        decoder = 2*(q+kv)*h + 3*i*h + q + 2*kv + 2*h
+        base = self.num_hidden_layers * decoder + 2*self.vocab_size*h + h
+        adapters = self.num_hidden_layers * rank * (7*h + 2*q + 3*i + 2*kv)
         return base, adapters
 
 

@@ -17,12 +17,13 @@ def cuda_required():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("tile", [0, 5])
 @pytest.mark.parametrize("head_dim,rotary_dim", [(8, 4), (128, 64), (16, 12), (16, 16)])
-def test_projection_owned_rotary_preserves_shared_gradients(dtype, tile, head_dim, rotary_dim, monkeypatch):
+def test_projection_owned_rotary_preserves_shared_gradients(dtype, tile, head_dim, rotary_dim, monkeypatch, tiny_config):
     import causal_tuner.kernels.core_cuda as core
-    from causal_tuner.kernels.linear import project_group
+    from causal_tuner.kernels.linear import LORA_TILE_ROWS, project_group
     from causal_tuner.modeling.rotary import rotate
     width = head_dim*4
-    modules = [Projection(width, out, bias=True, rank=rank, base_dtype=dtype, compute_dtype=dtype, device="cuda")
+    modules = [Projection(width, out, bias=True, rank=rank, base_dtype=dtype, compute_dtype=dtype, device="cuda",
+                          initializer_range=tiny_config.initializer_range)
                for out, rank in zip((width, head_dim, head_dim), (3, 5, 7))]
     for module in modules:
         torch.nn.init.normal_(module.lora_B, std=.03)
@@ -55,7 +56,7 @@ def test_projection_owned_rotary_preserves_shared_gradients(dtype, tile, head_di
     ag = torch.autograd.grad(actual, parameters, signals, retain_graph=True)
     eg = torch.autograd.grad(expected, parameters, signals)
     repeated = torch.autograd.grad(actual, parameters, signals)
-    assert 0 < largest_tile <= (tile or 4096)
+    assert 0 < largest_tile <= (tile or LORA_TILE_ROWS)
     for a, e, r in zip(ag, eg, repeated):
         torch.testing.assert_close(a, e, **tolerance)
         torch.testing.assert_close(a, r, rtol=0, atol=0)
@@ -63,10 +64,10 @@ def test_projection_owned_rotary_preserves_shared_gradients(dtype, tile, head_di
     torch.testing.assert_close(x, original_input, rtol=0, atol=0)
 
 
-def test_owned_rotary_beyond_512k():
+def test_owned_rotary_beyond_512k(full_config):
     from causal_tuner.kernels.core_cuda import rotate_owned_qk
     # One extra token also exercises the masked tail after 65,536 position tiles.
-    rows, head_dim, rotary_dim = 524289, 128, 64
+    rows, head_dim, rotary_dim = 524289, full_config.head_dim, full_config.rotary_dim
     query = torch.randn(rows, 3*head_dim, device="cuda", dtype=torch.bfloat16)
     key = torch.randn(rows, head_dim, device="cuda", dtype=torch.bfloat16)
     original = (query.clone(), key.clone())
@@ -86,20 +87,22 @@ def test_owned_rotary_beyond_512k():
             torch.testing.assert_close(actual[start:start+4096].reshape_as(expected), expected, rtol=0, atol=0)
 
 
-def test_nf4_projection_rotary_input_gradient():
+def test_nf4_projection_rotary_input_gradient(tiny_config):
     pytest.importorskip("bitsandbytes")
     from causal_tuner.kernels.linear import project_group
     from causal_tuner.modeling.rotary import rotate
-    modules = [Projection(32, out, bias=True, rank=4, device="cuda") for out in (32, 8, 8)]
+    modules = [Projection(tiny_config.hidden_size, out, bias=True, rank=4, device="cuda",
+                          initializer_range=tiny_config.initializer_range)
+               for out in (tiny_config.q_size, tiny_config.kv_size, tiny_config.kv_size)]
     for module in modules:
         module.install_nf4(module.weight.detach().clone(), "cuda")
         torch.nn.init.normal_(module.lora_B, std=.1)
-    x = torch.randn(2, 7, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    angles = torch.randn(2, 7, 2, device="cuda")
+    x = torch.randn(2, 7, tiny_config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    angles = torch.randn(2, 7, tiny_config.rotary_dim//2, device="cuda")
     cosine, sine = angles.cos().bfloat16(), angles.sin().bfloat16()
-    actual = project_group(modules, x, 5, rotary=(cosine, sine, 8))
+    actual = project_group(modules, x, 5, rotary=(cosine, sine, tiny_config.head_dim))
     raw = project_group(modules, x, 5)
-    expected = tuple(rotate(t.reshape(2, 7, -1, 8), cosine, sine).reshape_as(t) if i < 2 else t
+    expected = tuple(rotate(t.reshape(2, 7, -1, tiny_config.head_dim), cosine, sine).reshape_as(t) if i < 2 else t
                      for i, t in enumerate(raw))
     signal = tuple(torch.randn_like(t) for t in actual)
     parameters = (x, *(p for m in modules for p in m.parameters() if p.requires_grad))
@@ -355,8 +358,10 @@ def test_cached_kernel_specialization_streams_and_launch_hooks(monkeypatch):
 def test_empty_tiled_inputs_return_zero_parameter_gradients(tiny_config, kind):
     from causal_tuner.modeling.model import MLP
     from causal_tuner.kernels.linear import project_group
-    module = MLP(tiny_config, Runtime(rank=4, mlp_tile=5), "cuda") if kind == "mlp" else Projection(32, 32, rank=4, device="cuda")
-    x = torch.empty(2, 0, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    module = (MLP(tiny_config, Runtime(rank=4, mlp_tile=5), "cuda") if kind == "mlp"
+              else Projection(tiny_config.hidden_size, tiny_config.q_size, rank=4, device="cuda",
+                              initializer_range=tiny_config.initializer_range))
+    x = torch.empty(2, 0, tiny_config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     output = module(x) if kind == "mlp" else project_group((module,), x, 5)[0]
     gradients = torch.autograd.grad(output.sum(), (x, *(p for p in module.parameters() if p.requires_grad)))
     assert gradients[0].shape == x.shape

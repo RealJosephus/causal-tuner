@@ -35,12 +35,13 @@ def test_fused_tiled_mlp_independent_gradients(tiny_config, dtype, train_input, 
         for name, rank in (("gate_proj", 3), ("up_proj", 5), ("down_proj", 7)):
             original = getattr(module, name)
             setattr(module, name, Projection(original.weight.shape[1], original.weight.shape[0], rank=rank,
+                                             initializer_range=tiny_config.initializer_range,
                                              base_dtype=dtype, compute_dtype=dtype, device="cuda"))
     for name, parameter in module.named_parameters():
         if "lora_B" in name:
             torch.nn.init.normal_(parameter, std=.1)
     reference = copy.deepcopy(module)
-    x = torch.randn(2, 7, 32, device="cuda", dtype=dtype, requires_grad=train_input)
+    x = torch.randn(2, 7, tiny_config.hidden_size, device="cuda", dtype=dtype, requires_grad=train_input)
     y = x.detach().clone().requires_grad_(train_input)
     actual = module(x)
     expected = plain_linear(reference.down_proj, F.silu(plain_linear(reference.gate_proj, y))*plain_linear(reference.up_proj, y))
@@ -60,15 +61,17 @@ def test_fused_tiled_mlp_independent_gradients(tiny_config, dtype, train_input, 
 @pytest.mark.parametrize("kind", ["mlp", "projection"])
 def test_full_width_bf16_tiles_against_independent_autograd(kind, full_config):
     require_cuda()
-    from causal_tuner.kernels.linear import project_group
+    from causal_tuner.kernels.linear import LORA_TILE_ROWS, project_group
     torch.manual_seed(1701)
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-    module = (MLP(full_config, Runtime(rank=256, mlp_tile=4096), "cuda") if kind == "mlp"
-              else Projection(4096, 4096, rank=256, device="cuda"))
+    runtime = Runtime(mlp_tile=LORA_TILE_ROWS)
+    module = (MLP(full_config, runtime, "cuda") if kind == "mlp"
+              else Projection(full_config.hidden_size, full_config.q_size, rank=runtime.rank,
+                              initializer_range=full_config.initializer_range, device="cuda"))
     for name, parameter in module.named_parameters():
         if "lora_B" in name:
             torch.nn.init.normal_(parameter, std=.005)
-    x = torch.randn(1, 4099, 4096, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(1, LORA_TILE_ROWS+3, full_config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     saved = x.detach().clone()
     y = x.detach().clone().requires_grad_(True)
     actual = module(x) if kind == "mlp" else project_group((module,), x, 0)[0]
@@ -92,16 +95,17 @@ def test_full_width_bf16_tiles_against_independent_autograd(kind, full_config):
 
 
 @pytest.mark.parametrize("ranks", [(4, 4, 4), (3, 5, 7)])
-def test_shared_qkv_with_bias_and_fp32_adapter_accumulation(ranks):
+def test_shared_qkv_with_bias_and_fp32_adapter_accumulation(ranks, tiny_config):
     require_cuda()
     from causal_tuner.kernels.linear import project_group
-    modules = [Projection(32, out, bias=True, rank=rank, compute_dtype=torch.bfloat16, device="cuda")
-               for out, rank in zip((32, 8, 8), ranks)]
+    modules = [Projection(tiny_config.hidden_size, out, bias=True, rank=rank, device="cuda",
+                          initializer_range=tiny_config.initializer_range)
+               for out, rank in zip((tiny_config.q_size, tiny_config.kv_size, tiny_config.kv_size), ranks)]
     for module in modules:
         torch.nn.init.normal_(module.lora_B, std=.1)
         torch.nn.init.normal_(module.bias, std=.1)
     reference = copy.deepcopy(modules)
-    x = torch.randn(2, 9, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(2, 9, tiny_config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     y = x.detach().clone().requires_grad_(True)
     outputs = project_group(modules, x, tile=4)
     targets = [plain_linear(module, y) for module in reference]

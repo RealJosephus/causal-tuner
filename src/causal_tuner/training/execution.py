@@ -38,11 +38,12 @@ def execution_policy(config, runtime, rows, longest, *, cuda, offload, quantized
             # allocation. Resident layers also retain norm/projection inputs,
             # FA2 tensors and keys/values outside the optional MLP cache.
             state = 3*config.parameter_counts(runtime.rank)[1]*state_size
-            kv = 2*config.kv_size
-            resident = rows*((6*config.hidden_size+kv)*size+8)*config.num_hidden_layers
+            # Query and attention output each use the configured query width.
+            attention = 2*config.q_size + 2*config.kv_size
+            resident = rows*((4*config.hidden_size+attention)*size+8)*config.num_hidden_layers
             def workspace(chunk):
                 chunk = chunk if runtime.mlp_tile is None else runtime.mlp_tile
-                return (rows*(8*config.hidden_size+kv)*size
+                return (rows*(4*config.hidden_size+attention+2*config.q_size)*size
                         +3*min(chunk or rows, rows)*config.intermediate_size*size)
             if not checkpoint and state+resident+workspace(tile) > available_bytes:
                 checkpoint, tile = True, 4096

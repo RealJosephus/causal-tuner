@@ -3,6 +3,10 @@
 import torch
 
 
+# Limit token rows per low-rank workspace in both ordinary and QAT updates.
+LORA_TILE_ROWS = 4096
+
+
 def materialize(weight, state, dtype):
     if state is not None:
         if weight.is_cuda and weight.dtype == torch.uint8 and weight.is_contiguous() and state.quant_type == "nf4":
@@ -60,7 +64,7 @@ class _LoRAGroup(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, dtype, tile, states, cosine, sine, head_dim, residual, *parameters):
         ctx.save_for_backward(x, cosine, sine, *parameters)
-        ctx.dtype, ctx.tile, ctx.states = dtype, tile or 4096, states
+        ctx.dtype, ctx.tile, ctx.states = dtype, tile or LORA_TILE_ROWS, states
         ctx.head_dim = head_dim
         flat = x.reshape(-1, x.shape[-1]).to(dtype)
         outputs = []

@@ -17,7 +17,7 @@ from conftest import batch
 def test_config_has_no_implicit_model_dimensions(tiny_config):
     raw = tiny_config.to_dict()
     for key in ("model_type", "vocab_size", "hidden_size", "num_key_value_heads", "head_dim",
-                "max_position_embeddings", "pad_token_id", "eos_token_id", "rope_parameters"):
+                "max_position_embeddings", "pad_token_id", "eos_token_id", "initializer_range", "rope_parameters"):
         with pytest.raises(ValueError):
             ModelConfig.from_dict({k: v for k, v in raw.items() if k != key})
     for override in ({"model_type": "other"}, {"rope_parameters": {"rope_type": "default"}},
@@ -31,6 +31,19 @@ def test_config_has_no_implicit_model_dimensions(tiny_config):
                 ModelConfig.from_dict({**raw, "rope_parameters": {**raw["rope_parameters"], field: value}})
 
 
+def test_base_initialization_uses_config_without_rescaling_lora(tiny_config):
+    def initialize(std):
+        torch.manual_seed(19)
+        config = ModelConfig.from_dict({**tiny_config.to_dict(), "initializer_range": std})
+        return CausalLM(config, Runtime(rank=3, base_dtype=torch.float32))
+
+    model, wider = initialize(.013), initialize(.026)
+    assert not model.model.embed_tokens.weight[tiny_config.pad_token_id].count_nonzero()
+    for name, parameter in model.named_parameters():
+        scale = 2 if name.endswith(".weight") and "norm" not in name else 1
+        torch.testing.assert_close(wider.get_parameter(name), parameter*scale, atol=0, rtol=0)
+
+
 def test_tokenizer_uses_configured_ids_and_excludes_padding(tokenizer, tiny_config):
     size = len(tokenizer.get_vocab())
     assert size < tiny_config.vocab_size
@@ -41,10 +54,10 @@ def test_tokenizer_uses_configured_ids_and_excludes_padding(tokenizer, tiny_conf
             tokenizer.validate(replace(tiny_config, **change))
 
 
-@pytest.mark.parametrize("kv_heads", [1, 2, 4])
-def test_kv_groups_and_head_scale_roundtrip(tmp_path, tiny_config, kv_heads):
+@pytest.mark.parametrize("heads,kv_heads", [(4, 1), (4, 2), (4, 4), (6, 2)])
+def test_kv_groups_and_head_scale_roundtrip(tmp_path, tiny_config, heads, kv_heads):
     from causal_tuner.checkpointing.huggingface import load_weights
-    cfg = replace(tiny_config, hidden_size=64, head_dim=16, num_key_value_heads=kv_heads,
+    cfg = replace(tiny_config, hidden_size=64, head_dim=16, num_attention_heads=heads, num_key_value_heads=kv_heads,
                   vocab_size=113, pad_token_id=4, eos_token_id=9, rope_theta=250000., rope_factor=2.,
                   partial_rotary_factor=.75)
     runtime = Runtime(rank=3, base_dtype=torch.float32, compute_dtype=torch.float32, attention="vanilla")
@@ -78,10 +91,10 @@ def test_native_qwen2_full_weight_layout(full_config):
         k: v.shape for k, v in reference.state_dict().items()}
 
 
-@pytest.mark.parametrize("kv_heads,fraction", [(1, .5), (2, .75)])
-def test_native_qwen2_logits_loss_and_gradients(tmp_path, tiny_config, full_config, kv_heads, fraction):
+@pytest.mark.parametrize("heads,kv_heads,fraction", [(4, 1, .5), (4, 2, .75), (6, 2, .75)])
+def test_native_qwen2_logits_loss_and_gradients(tmp_path, tiny_config, full_config, heads, kv_heads, fraction):
     transformers = pytest.importorskip("transformers", minversion="5.5.0")
-    cfg = replace(tiny_config, hidden_size=64, head_dim=16, num_key_value_heads=kv_heads,
+    cfg = replace(tiny_config, hidden_size=64, head_dim=16, num_attention_heads=heads, num_key_value_heads=kv_heads,
                   rope_theta=full_config.rope_theta, partial_rotary_factor=fraction)
     runtime = Runtime(rank=0, base_dtype=torch.float32, compute_dtype=torch.float32,
                       attention="vanilla", checkpoint=False)

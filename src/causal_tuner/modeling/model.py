@@ -72,12 +72,12 @@ class Attention(nn.Module):
         super().__init__()
         self.config, self.runtime = config, runtime
         kwargs = dict(rank=runtime.rank, base_dtype=runtime.base_dtype, train_dtype=runtime.train_dtype,
-                      compute_dtype=runtime.compute_dtype, device=device)
-        h, d = config.hidden_size, config.kv_size
-        self.q_proj = Projection(h, h, bias=True, role="q_proj", **kwargs)
-        self.k_proj = Projection(h, d, bias=True, role="k_proj", **kwargs)
-        self.v_proj = Projection(h, d, bias=True, role="v_proj", **kwargs)
-        self.o_proj = Projection(h, h, role="o_proj", **kwargs)
+                      compute_dtype=runtime.compute_dtype, initializer_range=config.initializer_range, device=device)
+        h, q, kv = config.hidden_size, config.q_size, config.kv_size
+        self.q_proj = Projection(h, q, bias=True, role="q_proj", **kwargs)
+        self.k_proj = Projection(h, kv, bias=True, role="k_proj", **kwargs)
+        self.v_proj = Projection(h, kv, bias=True, role="v_proj", **kwargs)
+        self.o_proj = Projection(q, h, role="o_proj", **kwargs)
 
     def forward(self, x, cosine, sine, segments, spans, attention_end, layout=None, *, residual=None, qat=None):
         b, s, _ = x.shape
@@ -108,7 +108,7 @@ class Attention(nn.Module):
                 if torch.cuda.memory_allocated(q.device)+workspace > r.gpu_budget_bytes:
                     raise MemoryError("Dense attention workspace exceeds the remaining GPU budget; choose an explicit memory configuration")
             y = flash_dense(q, k, v, spans, attention_end, layout=layout)
-        y = y.reshape(b, s, -1)
+        y = y.reshape(b, s, c.q_size)
         if qat is None and can_fuse(self.o_proj, y):
             return project_group((self.o_proj,), y, r.projection_tile, residual=residual)[0]
         output = project(self.o_proj, y)
@@ -121,7 +121,7 @@ class MLP(nn.Module):
         self.tile = runtime.mlp_tile
         self.cache_intermediates = False
         kwargs = dict(rank=runtime.rank, base_dtype=runtime.base_dtype, train_dtype=runtime.train_dtype,
-                      compute_dtype=runtime.compute_dtype, device=device)
+                      compute_dtype=runtime.compute_dtype, initializer_range=config.initializer_range, device=device)
         h, i = config.hidden_size, config.intermediate_size
         self.gate_proj = Projection(h, i, role="gate_proj", **kwargs)
         self.up_proj = Projection(h, i, role="up_proj", **kwargs)
@@ -172,6 +172,8 @@ class Decoder(nn.Module):
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size,
                                          padding_idx=config.pad_token_id, dtype=runtime.base_dtype, device=device)
+        nn.init.normal_(self.embed_tokens.weight, std=config.initializer_range)
+        nn.init.zeros_(self.embed_tokens.weight[config.pad_token_id])
         self.layers = nn.ModuleList([Layer(config, runtime, device) for _ in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps, runtime.base_dtype, device)
 
@@ -191,6 +193,7 @@ class CausalLM(nn.Module):
         self.model = Decoder(config, runtime, device)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False,
                                  dtype=runtime.base_dtype, device=device)
+        nn.init.normal_(self.lm_head.weight, std=config.initializer_range)
         self.offload = None
         self.last_execution = {}
         for name, param in self.named_parameters():
@@ -256,7 +259,8 @@ class CausalLM(nn.Module):
         attention_cost = 0
         if checkpoint_enabled and policy.attention_cache_bytes and group_size == 1 and r.attention == "flash_attention_2":
             operations = len(layout.groups) if layout.mode == "groups" else 1
-            attention_cost = x.numel()*x.element_size() + x.numel()//x.shape[-1]*self.config.num_attention_heads*4 + operations*16
+            rows = x.numel()//x.shape[-1]
+            attention_cost = rows*(self.config.q_size*x.element_size() + self.config.num_attention_heads*4) + operations*16
             attention_layers = min(len(self.model.layers), policy.attention_cache_bytes//attention_cost)
         self.last_execution = dict(rows=x.numel()//x.shape[-1], checkpoint=checkpoint_enabled,
                                    calibrated=policy.calibrated, mlp_tile=policy.mlp_tile,

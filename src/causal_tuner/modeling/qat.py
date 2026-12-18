@@ -5,7 +5,7 @@ import random
 
 import torch
 from torch.nn import functional as F
-from ..kernels.linear import accumulate
+from ..kernels.linear import LORA_TILE_ROWS, accumulate
 
 
 @dataclass(frozen=True)
@@ -178,8 +178,8 @@ class _MergedLinear(torch.autograd.Function):
         # directly into dA and dB without allocating a dense base gradient.
         ac, bc = a.to(x.dtype), b.to(x.dtype)
         da, db = torch.zeros_like(a), torch.zeros_like(b)
-        for start in range(0, len(x), 4096):
-            part = slice(start, start+4096)
+        for start in range(0, len(x), LORA_TILE_ROWS):
+            part = slice(start, start+LORA_TILE_ROWS)
             accumulate(da, (dy[part] @ bc).T, x[part], add=start > 0)
             accumulate(db, dy[part].T, x[part] @ ac.T, add=start > 0)
         return dx, None, da, db, None, None, None, None, None
