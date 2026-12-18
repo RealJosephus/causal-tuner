@@ -1,6 +1,21 @@
 """Small forward/backward probes before allocating production model state."""
 
 import torch
+from torch.nn import functional as F
+
+
+def _mlp_reference(mlp, inputs):
+    """Untiled autograd reference for the BF16 LoRA probe."""
+    def project(module, x):
+        base = F.linear(x, module.base_weight().bfloat16())
+        low = F.linear(x, module.lora_A.bfloat16())
+        # Match forward_linear's single rounding of base + low @ B.T.
+        # Rounding the adapter product first can erase small residuals.
+        return torch.addmm(base, low, module.lora_B.bfloat16().T)
+
+    x = inputs.flatten(0, 1)
+    hidden = F.silu(project(mlp.gate_proj, x)) * project(mlp.up_proj, x)
+    return project(mlp.down_proj, hidden).reshape_as(inputs)
 
 
 def probe_backends(args, device, config):
@@ -61,16 +76,15 @@ def probe_backends(args, device, config):
             approximate = torch.autograd.grad(norm(inputs, reuse_grad=True), inputs, signal.clone())[0].float()
             if (approximate-exact).norm() > .005*exact.norm():
                 raise RuntimeError("Reconstructed RMSNorm probe exceeded the gradient error tolerance")
-        def plain(module, value):
-            linear = torch.nn.functional.linear
-            return linear(value, module.base_weight().bfloat16())+linear(linear(value, module.lora_A.bfloat16()), module.lora_B.bfloat16())
-        reference = plain(mlp.down_proj, torch.nn.functional.silu(plain(mlp.gate_proj, inputs))*plain(mlp.up_proj, inputs))
+        reference = _mlp_reference(mlp, inputs)
         actual = mlp(inputs)
         torch.testing.assert_close(actual, reference, rtol=.05, atol=.005)
         signal = torch.randn_like(actual)
-        parameters = (inputs, *(p for p in mlp.parameters() if p.requires_grad))
-        for a, e in zip(torch.autograd.grad(actual, parameters, signal), torch.autograd.grad(reference, parameters, signal)):
-            torch.testing.assert_close(a, e, rtol=.05, atol=.005)
+        parameters = {"inputs": inputs, **{name: p for name, p in mlp.named_parameters() if p.requires_grad}}
+        actual_grads = torch.autograd.grad(actual, parameters.values(), signal)
+        expected_grads = torch.autograd.grad(reference, parameters.values(), signal)
+        for name, a, e in zip(parameters, actual_grads, expected_grads):
+            torch.testing.assert_close(a, e, rtol=.05, atol=.005, msg=lambda msg: f"MLP gradient for {name}\n{msg}")
         loss_head = torch.randn(4099, fixture.hidden_size, device=device, dtype=torch.float32, requires_grad=True)
         targets = torch.randint(4099, (2, 7), device=device)
         weights = torch.rand(2, 7, device=device)

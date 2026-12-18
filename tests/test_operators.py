@@ -116,6 +116,31 @@ def test_bf16_head_gradient_uses_fp32_accumulation(device):
     assert not torch.equal(head.grad, expected.bfloat16().float())
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_bf16_mlp_probe_preserves_cancellation_in_gate_gradient(tiny_config, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    from causal_tuner.kernels.probe import _mlp_reference
+    mlp = MLP(tiny_config, Runtime(rank=4), device)
+    eps = torch.finfo(torch.bfloat16).eps
+    with torch.no_grad():
+        for p in mlp.parameters():
+            p.zero_()
+        # The up projection is -1 + (1 + eps) * (1 - eps). Rounding the
+        # product to BF16 before the addition would give a zero gradient.
+        mlp.up_proj.weight[0, 0] = -1
+        mlp.up_proj.lora_A[0, 0] = 1 + eps
+        mlp.up_proj.lora_B[0, 0] = 1 - eps
+        mlp.gate_proj.lora_A[0, 0] = 1
+        mlp.down_proj.weight[0, 0] = 1
+    x = torch.ones(2, 7, tiny_config.hidden_size, dtype=torch.bfloat16, device=device)
+    output = _mlp_reference(mlp, x)
+    assert output.shape == x.shape
+    grad, = torch.autograd.grad(output.sum(), mlp.gate_proj.lora_B)
+    # Each token contributes SiLU'(0) * (-eps**2).
+    assert grad[0, 0].item() == -14 * .5 * eps**2
+
+
 @pytest.mark.parametrize("rank", [0, 4])
 def test_tiled_mlp_forward_and_all_gradients(tiny_config, rank):
     runtime = Runtime(rank=rank, base_dtype=torch.float32, train_dtype=torch.float32,
