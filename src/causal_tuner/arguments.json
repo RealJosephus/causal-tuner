@@ -83,7 +83,38 @@
   "dataset_name": {
     "default": null,
     "type": "str",
+    "help": "Raw input or one or more prepared sources. Multiple prepared sources are mixed by update.",
     "required": true
+  },
+  "rl": {
+    "default": false,
+    "type": "bool",
+    "help": "Prepare text prompts with target and verifier for on-policy RL."
+  },
+  "rl_batch_size": {
+    "default": 64,
+    "type": "int",
+    "help": "Prompts per RL sampling batch, independent of SFT total_batch_size."
+  },
+  "rl_group_size": {
+    "default": 2,
+    "type": "int",
+    "help": "Independent on-policy responses per prompt for RLOO."
+  },
+  "rl_cuda_graph": {
+    "default": true,
+    "type": "bool",
+    "help": "Replay full-size incremental FA2 decoding batches with one CUDA graph."
+  },
+  "rl_max_new_tokens": {
+    "default": 64,
+    "type": "int",
+    "help": "Maximum response tokens per sample, including EOS."
+  },
+  "dataset_repeats": {
+    "default": null,
+    "type": "int",
+    "help": "Positive passes per prepared dataset, in dataset-name order, within each mixed epoch."
   },
   "dataset_revision": {
     "default": null,

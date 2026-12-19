@@ -81,7 +81,16 @@ class Trainer:
             metrics["qat"]["layout"] = "mixed" if profile.layout_seed is not None else "q4_k_m"
         return metrics
 
-    def _optimizer_update(self, batches, lr, *, qat=None):
+    def rl_update(self, batches, policy, *, step, total_steps):
+        from .rl import RolloutStats, rollout_batches
+        stats = RolloutStats()
+        trajectories = rollout_batches(self.model, policy, self.args, batches, stats)
+        lr = learning_rate(self.args, step, total_steps)
+        metrics = self._optimizer_update(trajectories, lr, policy=policy, stats=stats)
+        metrics.update(stats.metrics(), input_batches=stats.batches)
+        return metrics
+
+    def _optimizer_update(self, batches, lr, *, qat=None, policy=None, stats=None):
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         total_loss = torch.zeros((), device=self.device, dtype=torch.float32)
@@ -107,28 +116,46 @@ class Trainer:
                 spans = runs(canonical_segments(batch["attention_mask"], batch.get("segment_ids")))
             longest = max((end-start for _, start, end in spans), default=0)
             min_longest_segment = longest if min_longest_segment is None else min(min_longest_segment, longest)
-            targets, weights = prediction_targets(batch)
-            rows = active_rows(weights, self.device)
+            if policy is None:
+                targets, weights = prediction_targets(batch)
+                rows = active_rows(weights, self.device)
+            else:
+                # SFT masks are non-negative. RLOO has both signs and uses
+                # explicit next-action targets, already shifted and segmented.
+                targets, weights = batch["prediction_targets"], batch["prediction_weights"]
+                rows = active_rows(weights.abs(), self.device)
             targets, weights = targets.to(self.device), weights.to(self.device)
             batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
             hidden = self.model(batch) if qat is None else self.model(batch, qat=qat)
             execution.append(dict(self.model.last_execution))
             head = self.model.lm_head.weight
+            if policy is not None:
+                head = policy.head(self.model)
             loss = projection_loss(hidden, head if qat is None else head.detach(), targets, weights,
                                    token_budget=self.args.loss_token_budget,
                                    compute_dtype=self.model.runtime.compute_dtype,
                                    implementation=self.args.loss_implementation,
                                    cut_chunk_size=self.args.cut_chunk_size,
-                                   reuse_hidden=not self.model.model.norm.weight.requires_grad, rows=rows)
+                                   reuse_hidden=policy is None and not self.model.model.norm.weight.requires_grad, rows=rows)
             # Loss backends retain whatever their backward needs. The fused
             # backend only retains gradients, so release the full model output.
-            del hidden
+            del hidden, head
             loss.backward()
             if self.model.offload is not None:
                 self.model.offload.synchronize()
             total_loss.add_(loss.detach())
-            total_weight.add_(weights.sum())
+            if policy is None:
+                total_weight.add_(weights.sum())
             del loss, batch
+        if stats is not None:
+            if not stats.responses:
+                raise ValueError("An RL update requires at least one group")
+            # Mean over sampled sequences, including zero-advantage groups.
+            total_weight.fill_(stats.responses)
+            if not stats.informative:
+                # Adam moments and weight decay must not move on a tied batch.
+                return dict(loss=0., effective_weight=0., grad_norm=0., learning_rate=lr, microbatches=0,
+                            microbatch_rows=[], execution=[], valid_tokens=0, min_longest_segment=None)
         if microbatches == 0:
             raise ValueError("An optimizer update requires at least one microbatch")
         denominator = total_weight.clamp_min(1.0)

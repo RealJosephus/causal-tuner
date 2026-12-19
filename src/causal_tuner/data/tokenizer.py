@@ -105,7 +105,8 @@ class TrainingTokenizer:
     def encode(self, text):
         return self.backend.encode(text, add_special_tokens=False).ids
 
-    def messages(self, messages, *, assistant_only=False, last_only=False, tools=None, template_kwargs=None):
+    def messages(self, messages, *, assistant_only=False, last_only=False, tools=None, template_kwargs=None,
+                 add_generation_prompt=False):
         if not isinstance(messages, list) or not messages or any(not isinstance(m, dict) or "role" not in m or "content" not in m for m in messages):
             raise ValueError("messages must be a nonempty list of role/content mappings")
         source = self.template
@@ -120,7 +121,7 @@ class TrainingTokenizer:
         if isinstance(tools, list):
             tools = [json.loads(t) if isinstance(t, str) else t for t in tools]
         text = compiled_template(source).render(**{**self.special, **(template_kwargs or {}),
-               "messages": messages, "tools": tools, "add_generation_prompt": False})
+               "messages": messages, "tools": tools, "add_generation_prompt": add_generation_prompt})
         spans, parts, offset, start = [], [], 0, None
         for item in re.split("("+re.escape(MARKER)+"(?:START|END)\ue001)", text):
             if item == MARKER+"START\ue001":

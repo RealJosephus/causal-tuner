@@ -88,7 +88,9 @@ def checkpoint_manifest(writer, model, optimizer, *, step, cursor, signature, sc
     for param, name in names.items():
         writer.write("model/"+name, param)
     state_metadata = {}
-    if save_optimizer:
+    # A sequence of tied RL groups can precede Adam's first state allocation.
+    pristine = save_optimizer and cursor.get("optimizer_updates") == 0 and not optimizer.state
+    if save_optimizer and not pristine:
         for param, name in names.items():
             state = optimizer.state.get(param)
             if not state:
@@ -197,7 +199,8 @@ def restore_checkpoint(path, manifest, model, optimizer, *, require_optimizer=Tr
         for name, param in model.named_parameters():
             if param.requires_grad:
                 load("model/"+name, param)
-                if optimizer is not None and manifest["optimizer_saved"]:
+                if (optimizer is not None and manifest["optimizer_saved"]
+                        and not (manifest["cursor"].get("optimizer_updates") == 0 and not manifest["optimizer"])):
                     state = optimizer.state[param]
                     if set(manifest["optimizer"][name]) != {"step", "exp_avg", "exp_avg_sq"}:
                         raise ValueError("Checkpoint does not contain the required AdamW state")

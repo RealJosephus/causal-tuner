@@ -34,7 +34,7 @@ def prepare_dataset(args, tokenizer, vocab):
     records = iter(pipeline.examples(0))
     first = next(records, None)
     if first is None:
-        raise ValueError("No supervised data to prepare")
+        raise ValueError("No RL prompts to prepare" if args.rl else "No supervised data to prepare")
     columns = [key for key in first if not key.startswith("_")]
     features = features_for(columns)
     largest = 0
@@ -47,7 +47,7 @@ def prepare_dataset(args, tokenizer, vocab):
                 raise ValueError("Prepared records must have identical token fields")
             redundant.intersection_update(default_fields(record, redundant))
             largest = max(largest, footprint(record))
-            yield {key: list(record[key]) for key in columns}
+            yield {key: record[key] if isinstance(record[key], str) else list(record[key]) for key in columns}
 
     # Buffer only a bounded number of Python rows before the library writes
     # them. The final Arrow save uses the largest actual row, not the cap.

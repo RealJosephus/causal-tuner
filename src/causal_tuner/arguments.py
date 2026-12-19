@@ -9,7 +9,7 @@ from pathlib import Path
 PREPARE_ARGUMENTS = {
     "repo_id", "revision", "token", "output_dir", "max_sequence_length", "seed",
     "packing", "packing_batch_size", "assistant_only_loss", "last_assistant_only_loss", "data_buffer_budget_mib",
-    "hub_dataset_repo_id", "hub_private", "hub_gated",
+    "hub_dataset_repo_id", "hub_private", "hub_gated", "rl",
 }
 
 
@@ -31,11 +31,11 @@ def parser(prepare=False):
     schema = json.loads(Path(__file__).with_name("arguments.json").read_text())
     result.set_defaults(**{name: entry["default"] for name, entry in schema.items()})
     for name, entry in schema.items():
-        if not prepare and name == "hub_dataset_repo_id":
+        if not prepare and name in ("hub_dataset_repo_id", "rl"):
             continue
         if prepare and name not in PREPARE_ARGUMENTS and not name.startswith(("dataset_", "processor_", "hf_retry_", "endprompt_")):
             continue
-        if prepare and name == "dataset_format":
+        if prepare and name in ("dataset_format", "dataset_repeats"):
             continue
         flags = list(dict.fromkeys(["--"+name, "--"+name.replace("_", "-")]))
         options = dict(dest=name, help=entry.get("help", name.replace("_", " ").capitalize()))
@@ -43,6 +43,8 @@ def parser(prepare=False):
             options.update(type=parse_bool, nargs="?", const=True)
         else:
             options["type"] = {"int": int, "float": float, "str": str}[entry["type"]]
+        if name in ("dataset_name", "dataset_repeats") and not prepare:
+            options.update(action="extend", nargs="+", default=None)
         for key in ("choices", "required"):
             if key in entry:
                 options[key] = entry[key]
@@ -56,6 +58,25 @@ def parser(prepare=False):
 
 
 def validate(a, *, prepare=False):
+    if a.dataset_repeats is not None:
+        count = len(a.dataset_name) if isinstance(a.dataset_name, list) else 1
+        if a.dataset_format != "prepared" or a.dataset_streaming:
+            raise ValueError("dataset_repeats requires indexed prepared data")
+        if len(a.dataset_repeats) != count or any(n < 1 for n in a.dataset_repeats):
+            raise ValueError("dataset_repeats requires one positive integer per dataset")
+        if all(n == 1 for n in a.dataset_repeats):
+            a.dataset_repeats = None
+    if isinstance(a.dataset_name, list):
+        if len(a.dataset_name) == 1:
+            a.dataset_name = a.dataset_name[0]
+        elif a.dataset_format != "prepared" or a.dataset_streaming:
+            raise ValueError("Multiple datasets require non-streaming --dataset-format prepared")
+    if a.rl:
+        if a.packing or a.assistant_only_loss or a.last_assistant_only_loss or a.endprompt_enable:
+            raise ValueError("RL prompts cannot use SFT packing, assistant loss masks or EndPrompt")
+        a.dataset_text_field = "messages"
+    if a.rl_group_size < 2 or a.rl_batch_size < 1 or a.rl_max_new_tokens < 1:
+        raise ValueError("RL needs at least two responses, a positive batch size and a positive generation limit")
     for name, value in vars(a).items():
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"{name} must be finite")

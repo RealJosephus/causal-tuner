@@ -39,7 +39,7 @@ CUDA_VISIBLE_DEVICES=0 causal-tune \
 
 Paths, lengths, and step counts in the examples are placeholders for the intended run. `--repo-id` accepts a local model directory or a Hub model repository. `--dataset-name` accepts a local data source or a Hub dataset repository.
 
-`--num-train-epochs` sets an epoch-based run. `--max-steps` defaults to `-1`; setting it to a positive value selects an optimizer-update horizon instead and takes priority over epochs. Streaming epoch-based runs require an integer epoch count.
+`--num-train-epochs` sets an epoch-based run. A positive `--max-steps` overrides epochs and sets a step horizon. Its default is `-1`. Streaming epoch-based runs require an integer epoch count. For RL, see [how skipped updates count](#sampling-and-updates).
 
 | Command | Purpose |
 |---|---|
@@ -70,6 +70,64 @@ These simulations use range-based fitting for K-block scales. A specific GGUF ex
 Gradient accumulation sums weighted negative log-likelihood and gradients across an optimizer update, then divides once by `max(total_effective_weight, 1)`. AdamW applies weight decay to matrices. Padding-token lookup suppresses the configured padding row's gradient.
 
 Warmup starts at zero and counts completed optimizer updates. It must fit within a known update horizon; a one-update run skips warmup. `--learning-rate-end` is the absolute final learning rate for a decay schedule.
+
+## Text reinforcement learning
+
+Prepare each source separately. Pass `--rl` to `causal-tune-prepare` for prompts that have a machine-checkable answer. The input needs three fields per row.
+
+```jsonl
+{"messages":[{"role":"user","content":"What is 7 times 6? Answer with the number."}],"target":"42","verifier":"numeric"}
+{"messages":[{"role":"user","content":"Give one primary color in the RGB model, in lowercase."}],"target":["red","green","blue"],"verifier":"exact_match"}
+{"messages":[{"role":"user","content":"Return a JSON object with the key count and integer value three."}],"target":{"count":3},"verifier":"json_match"}
+{"messages":[{"role":"user","content":"Make 48 with 3, 3 and 8. Give only the expression."}],"target":{"numbers":[3,3,8],"goal":48},"verifier":"expression"}
+```
+
+The final message is a user request. Earlier text turns can include system messages and assistant history. The tokenizer renders the chat with `add_generation_prompt=True`. Only messages enter the prompt. Set `--max-sequence-length` to the input limit at preparation time. Oversized inputs and invalid targets fail with a row number. RL preparation produces three columns, `prompt_ids` (int32 list), `target` (one JSON serialization) and `verifier`. It supports the same local and Hub destinations as SFT preparation, including `--hub-dataset-repo-id`.
+
+```bash
+causal-tune-prepare --repo-id /models/base-model --rl \
+  --dataset-name /data/questions.jsonl --max-sequence-length 1536 \
+  --output-dir /data/prompts
+
+causal-tune --repo-id /models/base-model --dataset-format prepared \
+    --dataset-name /data/prompts --rl-batch-size 64 --rl-group-size 2 \
+  --rl-max-new-tokens 64 --save-optimizer-state --output-dir run-rl
+
+causal-tune --repo-id /models/base-model --dataset-format prepared \
+  --dataset-name /data/prompts /data/more-prompts /data/packed-sft \
+  --dataset-repeats 2 2 1 \
+    --rl-batch-size 64 --total-batch-size 1 --gradient-accumulation-steps 2 \
+  --num-train-epochs 1 --save-optimizer-state --output-dir run-mixed
+```
+
+Multiple prepared sources can also be supplied by repeating `--dataset-name`. The training command reads the objective and preparation settings from each manifest. Each input must use the training tokenizer. The model context must fit the prompt plus the generation limit. Indexed loading is required for RL and multiple sources. Use the same source order, revisions and sampling settings to resume. The original single-source SFT path retains its processing signature checks.
+
+### Sampling and updates
+
+The trainer uses on-policy RLOO on the current weights. A batch groups prompts from one source by verifier and approximate length. Prefill runs once per prompt. Independent responses share the initial prompt state and then use separate KV cache slots. Sampling uses temperature 1, all tokenizer IDs including modality tokens, and no truncation of the probability distribution. The output stops at the first configured EOS or the generation limit. Weight-table padding beyond the tokenizer is excluded from both sampling and policy loss. FA2 runs can reuse a CUDA graph for incremental decoding on unquantized weights. Use `--no-rl-cuda-graph` to disable it.
+
+The same `--microbatch-token-budget` that bounds gradient packs also chunks padded prefill work. For large batches the decoder reuses the KV buffers across graph sizes, compacting live responses as others finish. Graph memory scales with `rl_batch_size × rl_group_size × (longest_prompt + rl_max_new_tokens)`. Reduce the RL batch size if memory is tight during SFT replay.
+
+The [local verifiers](src/causal_tuner/verifiers.py) score the decoded response up to the first EOS or the configured limit, excluding the EOS marker. They trim outer whitespace, normalize line endings and never execute generated code. The row selects the rule.
+
+| Verifier | Target and reward |
+|---|---|
+| `exact_match` | A string or list of complete alternatives. Exact matches earn 1. |
+| `numeric` | A decimal string. A single equal decimal value earns 1. |
+| `json_match` | An object or list of object alternatives. Matching values, keys and types earn 1. Duplicate keys are invalid. |
+| `expression` | An object with `numbers` and `goal`. Exact operand counts and a correct arithmetic result earn 1. Uses rational arithmetic. |
+| `short_answer` | A string or list of alternatives. Exact answers earn 1. Whole answers equivalent after case, spacing or terminal period normalization earn 0.75. The marker `[NO_EVIDENCE]` also accepts a space or hyphen in place of its underscore for partial credit. |
+| `short_answer` with a source | For `{"answer":"Lima","source":2}`, return `Lima \| 2`. Omitting the source halves credit. A wrong source earns 0. |
+| `scored_answer` | A list of groups such as `[{"answers":["blue","red"],"reward":1},{"answers":["green"],"reward":0.4}]`. Each group supplies its own reward in [0, 1]. Single-line whole answers ignore case, spacing, curly apostrophes and a final period. Groups must be disjoint after normalization. Unmatched or truncated responses earn 0. |
+| `list_items` | For `{"items":["red","blue","green"],"count":2}`, give two distinct items on separate lines, in either order. A complete exact set earns 1. Otherwise credit is 0.75 times the number of matching items divided by the requested count. Duplicate items, blank lines and excess guesses earn 0. |
+
+Other responses earn zero. `rl_reward` is the mean sampled reward and `rl_success_rate` is the fraction earning 1. Keep targets and verifiers consistent when preparing multiple sources. All supplied chat history stays in the prompt on every pass and is excluded from the policy loss. To change datasets between runs, start the next run from a [merged model](#merge-an-adapter) with a fresh output directory and optimizer.
+
+For each response the advantage is its reward minus the mean reward of the other responses to that prompt. The loss is the negative sum of action log probabilities weighted by that advantage, averaged over all sampled responses in the update. Only generated tokens contribute, including a sampled EOS. Equal-reward groups contribute zero and need no gradient recomputation. If every group ties, the trainer consumes the batch without advancing AdamW, applying weight decay or advancing the learning-rate counter.
+
+SFT retains its packed rows, masks and token weighting. MaskGIT and optional QAT replay apply to SFT only. Each mixed epoch uses one pass per source by default. Supply one positive integer per prepared source with `--dataset-repeats`. With RL first and SFT second, `--dataset-repeats 3 1 --num-train-epochs 1` uses each RL prompt three times with fresh samples and each packed SFT row once. Reverse the counts to repeat SFT. The scheduler independently shuffles each pass, keeps partial tails separate and shuffles whole accumulation groups together. It never recycles data to fill a batch. `--num-train-epochs` scales the entire mixture. A fractional epoch takes a prefix of the shuffled groups. Use the same repeat counts to resume. `--no-shuffle` preserves source and bucket order.
+
+When RL is present, checkpoint numbers, `--max-steps`, `--stop-after-updates` and `step` count scheduled groups including all-tie groups. The separate `optimizer_updates` counter drives the learning rate. Logs include `objective`, `optimizer_skipped`, `rl_reward`, `rl_informative_groups`, `rl_generated_tokens` and `rl_truncation_rate`. RL `valid_tokens` measures gradient replay work. `rl_generated_tokens_per_second` uses sampled tokens and the whole step duration.
 
 ## Data
 

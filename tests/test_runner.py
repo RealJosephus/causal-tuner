@@ -33,6 +33,44 @@ def runner_assets(tmp_path, args, tiny_config):
     return source
 
 
+def test_mixed_resume_after_tied_first_rollout(tmp_path, args, runner_assets):
+    from causal_tuner.arguments import parse_args
+    from causal_tuner.data.tokenizer import TrainingTokenizer
+    from causal_tuner.prepare import prepare_dataset
+    tk = TrainingTokenizer(runner_assets)
+    prompt = {"messages": [{"role": "user", "content": "one"}], "target": "impossible", "verifier": "exact_match"}
+    raw = tmp_path/"prompts.jsonl"
+    raw.write_text(json.dumps(prompt) + "\n")
+    sources = []
+    for path, flags in [(raw, ["--rl"]), (args.dataset_name, ["--packing", "--max-sequence-length", "6"])]:
+        dest = tmp_path/f"prepared-{len(sources)}"
+        preparation = parse_args(["--repo-id", str(runner_assets), "--dataset-name", str(path),
+                                  "--output-dir", str(dest), *flags], prepare=True)
+        sources.append(str(prepare_dataset(preparation, tk, 6)))
+    args.dataset_format = "prepared"
+    args.dataset_name = sources
+    args.rl_max_new_tokens = 3
+    args.gradient_accumulation_steps = 2
+    args.save_optimizer_state = True
+    args.output_dir = str(tmp_path/"resume")
+    args.stop_after_updates = 1
+    run(args)
+    first = json.loads((tmp_path/"resume"/"checkpoint-00000001"/"manifest.json").read_text())
+    assert first["optimizer"] == {} and first["cursor"]["optimizer_updates"] == 0
+    args.stop_after_updates = None
+    run(args)
+    args.output_dir = str(tmp_path/"continuous")
+    run(args)
+    paths = [tmp_path/p/"checkpoint-00000002" for p in ("continuous", "resume")]
+    manifests = [json.loads((p/"manifest.json").read_text()) for p in paths]
+    assert manifests[0]["cursor"] == manifests[1]["cursor"]
+    assert manifests[0]["cursor"]["optimizer_updates"] == 1
+    with safe_open(paths[0]/"state.safetensors", framework="pt") as a, safe_open(paths[1]/"state.safetensors", framework="pt") as b:
+        assert a.keys() == b.keys()
+        for key in a.keys():
+            torch.testing.assert_close(a.get_tensor(key), b.get_tensor(key), rtol=0, atol=0)
+
+
 def test_runner_without_explicit_gpu_budget(tmp_path, args, runner_assets, capsys):
     args.gpu_memory_budget_gib = 0
     args.output_dir, args.max_steps = str(tmp_path/"automatic-budget"), 1

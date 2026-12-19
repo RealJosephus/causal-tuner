@@ -12,6 +12,8 @@ _saving_lock = RLock()
 
 def features_for(columns):
     from datasets import Features, Sequence, Value
+    if set(columns) == {"prompt_ids", "target", "verifier"}:
+        return Features({"prompt_ids": Sequence(Value("int32")), "target": Value("string"), "verifier": Value("string")})
     supported = {"input_ids", "attention_mask", "segment_ids", "position_ids", "loss_weights", "labels",
                  "attention_end", "prediction_targets", "prediction_weights"}
     if not set(columns) <= supported:
@@ -67,7 +69,7 @@ def saving_batch_size(rows, *, dataset=None):
             config.DEFAULT_MAX_BATCH_SIZE, config.MAX_ROW_GROUP_SIZE = previous
 
 
-def load_prepared(args, processing):
+def load_prepared(args, processing, *, multiple=False):
     from datasets import Dataset, Features, load_dataset, load_from_disk
     from ..checkpointing.io import file_hash, safe_path
     source = Path(args.dataset_name)
@@ -84,7 +86,18 @@ def load_prepared(args, processing):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("version") != 3 or manifest.get("format") != "huggingface_datasets":
         raise ValueError("Unsupported prepared format; rebuild the dataset with causal-tune-prepare")
-    if manifest.get("processing") != processing:
+    actual = manifest.get("processing", {})
+    objective = actual.get("objective", "sft")
+    if objective not in ("rl", "sft"):
+        raise ValueError("Unsupported prepared objective")
+    if objective == "rl" or multiple:
+        if (actual.get("version") != 1 or actual.get("tokenizer") != processing["tokenizer"]
+                or type(actual.get("max_sequence_length")) is not int
+                or not 2 <= actual["max_sequence_length"] <= 524288):
+            raise ValueError("Prepared tokenizer or processing signature mismatch")
+        if objective == "rl" and args.dataset_streaming:
+            raise ValueError("RL grouping requires indexed prepared data. Disable dataset_streaming.")
+    elif actual != processing:
         raise ValueError("Prepared tokenizer or processing signature mismatch")
     if type(manifest.get("records")) is not int or manifest["records"] <= 0:
         raise ValueError("Prepared manifest record count is invalid")
@@ -100,6 +113,10 @@ def load_prepared(args, processing):
                           revision=revision, token=args.token, streaming=args.dataset_streaming), **options)
     if dataset.features != Features.from_dict(manifest["features"]):
         raise ValueError("Prepared dataset features differ from its processing manifest")
+    if objective == "rl" and dataset.features != features_for(["prompt_ids", "target", "verifier"]):
+        raise ValueError("Invalid prepared RL schema")
+    if objective == "sft" and "input_ids" not in dataset.features:
+        raise ValueError("Missing SFT input_ids")
     if isinstance(dataset, Dataset) and len(dataset) != manifest["records"]:
         raise ValueError("Prepared dataset record count mismatch")
     return dataset, manifest, revision

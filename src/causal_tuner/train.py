@@ -9,6 +9,10 @@ def training_plan(args, pipeline):
         return {"steps": args.max_steps, "batches": None, "source_per_epoch": None}
     if args.dataset_streaming:
         return {"steps": None, "batches": None, "source_per_epoch": pipeline.source_count}
+    if hasattr(pipeline, "plan"):
+        counts = [pipeline.plan(epoch, min(1., args.num_train_epochs-epoch))
+                  for epoch in range(math.ceil(args.num_train_epochs))]
+        return {"steps": sum(n for n, _ in counts), "batches": [b for _, b in counts], "source_per_epoch": None}
     # Preparation has already filtered and packed the stored records.
     prepared_batches = ((pipeline.source_count+args.total_batch_size-1)//args.total_batch_size
                         if args.dataset_format == "prepared" else None)
@@ -64,7 +68,7 @@ def run(args):
     from .modeling.config import ModelConfig
     from .modeling.model import CausalLM
     from .data.tokenizer import TrainingTokenizer
-    from .data.pipeline import DataPipeline
+    from .data.mixed import training_pipeline
     from .data.maskgit import MaskGIT
     from .checkpointing.huggingface import resolve_assets, load_weights, base_identity
     from .checkpointing.io import latest_checkpoint, restore_checkpoint, save_checkpoint, export_hf, export_adapter, GIB
@@ -98,11 +102,18 @@ def run(args):
     export_source = {"base_revision": None if Path(args.repo_id).is_dir() else assets.name,
                      "processor_revision": None if Path(args.processor_repo_id or args.repo_id).is_dir() else processor.name,
                      "tokenizer": tokenizer.signature}
-    pipeline = DataPipeline(args, tokenizer, token_count)
+    pipeline = training_pipeline(args, tokenizer, token_count, config.max_position_embeddings)
+    has_rl = getattr(pipeline, "has_rl", False)
     signature_args = {k: v for k, v in vars(args).items() if k not in {
         "token", "output_dir", "logging_steps", "save_steps", "save_total_limit", "save_optimizer_state",
         "use_wandb", "wandb_entity", "wandb_project", "wandb_run_name", "track_memory", "frozen_components", "stop_after_updates",
         "hub_dataset_repo_id", "hub_model_repo_id", "hub_private", "hub_gated"}}
+    # Keep the existing single-source SFT checkpoint identity unchanged.
+    if args.dataset_repeats is None:
+        signature_args.pop("dataset_repeats", None)
+    for key in list(signature_args):
+        if key == "rl" or (not has_rl and key.startswith("rl_")):
+            del signature_args[key]
     import importlib.metadata
     import platform
     versions = {"python": platform.python_version(), "torch": torch.__version__}
@@ -144,6 +155,9 @@ def run(args):
     optimizer = make_optimizer(model, args)
     round_key = json.dumps(signature["base"]["weights"], sort_keys=True) if args.qat else ""
     trainer = Trainer(model, optimizer, args, device=device, round_key=round_key)
+    if has_rl:
+        from .training.rollout import TextPolicy
+        policy = TextPolicy(tokenizer, config, device, args=args, max_prompt=pipeline.max_prompt)
     step, cursor = 0, {"epoch": 0, "batch": 0, "micro_step": 0, "source_examples": 0}
     if checkpoint:
         if remote:
@@ -196,19 +210,33 @@ def run(args):
                 start = time.perf_counter()
                 compiled_before = compiler.seconds
                 group_count, source_count = 0, 0
+                rl = "_rl" in first
+                accumulate = first.get("_accumulate", args.gradient_accumulation_steps)
                 def update_batches():
                     nonlocal group_count, source_count, first
-                    source = itertools.chain((first,), itertools.islice(for_update, args.gradient_accumulation_steps-1))
+                    source = itertools.chain((first,), itertools.islice(for_update, accumulate-1))
                     first = None
                     for b in source:
-                        value = maskgit(b, cursor["micro_step"]+group_count) if maskgit else b
+                        if ("_rl" in b) != rl:
+                            raise ValueError("An accumulation group cannot mix RL and SFT")
+                        b.pop("_accumulate", None)
+                        value = maskgit(b, cursor["micro_step"]+group_count) if maskgit and not rl else b
                         group_count += 1
                         source_count += b["_source_count"]
                         yield value
                 if args.track_memory:
                     torch.cuda.reset_peak_memory_stats()
                 schedule = streaming_schedule(args, plan, cursor, step) if total_steps is None else None
-                metrics = trainer.update(update_batches(), step=step, total_steps=total_steps, schedule=schedule)
+                optimizer_step = cursor.get("optimizer_updates", step)
+                if rl:
+                    metrics = trainer.rl_update(update_batches(), policy, step=optimizer_step, total_steps=total_steps)
+                else:
+                    metrics = trainer.update(update_batches(), step=optimizer_step, total_steps=total_steps, schedule=schedule)
+                if has_rl:
+                    metrics.setdefault("objective", "sft")
+                    metrics.setdefault("optimizer_skipped", False)
+                    cursor["optimizer_updates"] = optimizer_step + int(not metrics["optimizer_skipped"])
+                    metrics["optimizer_updates"] = cursor["optimizer_updates"]
                 if args.qat:
                     cursor["qat_updates"] = cursor.get("qat_updates", 0) + int("qat" in metrics)
                     metrics["qat_updates"] = cursor["qat_updates"]
@@ -224,6 +252,8 @@ def run(args):
                                host_rss_gib=check_host(args.host_memory_budget_gib*GIB)/GIB,
                                epoch=epoch, source_examples=cursor["source_examples"])
                 metrics["tokens_per_second"] = metrics["valid_tokens"]/metrics["elapsed_seconds"]
+                if rl:
+                    metrics["rl_generated_tokens_per_second"] = metrics["rl_generated_tokens"]/metrics["elapsed_seconds"]
                 gpu_peaks = check_gpu(budget)
                 if args.track_memory:
                     metrics.update(**gpu_peaks, host_peak_gib=host_peak_bytes()/GIB,

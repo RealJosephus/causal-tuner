@@ -40,6 +40,9 @@ def compact(record):
 
 
 def processing_signature(args, tokenizer):
+    if args.rl:
+        return {"version": 1, "objective": "rl", "tokenizer": tokenizer.signature,
+                "max_sequence_length": args.max_sequence_length}
     names = ("max_sequence_length", "dataset_text_field", "packing", "packing_batch_size", "assistant_only_loss",
              "last_assistant_only_loss", "endprompt_enable", "endprompt_logical_length", "endprompt_logical_length_min",
              "endprompt_prompts", "endprompt_prompt_loss_weight", "endprompt_context_loss_weight", "seed")
@@ -316,14 +319,20 @@ def local_records(path, byte_limit):
     elif extension == ".parquet":
         import pyarrow.parquet as pq
         with pq.ParquetFile(path) as handle:
+            schema = handle.schema_arrow
+            json_columns = [field.name for field in schema if getattr(field.type, "extension_name", "") == "arrow.json"]
             for batch in handle.iter_batches(batch_size=1):
-                yield from batch.to_pylist()
+                for row in batch.to_pylist():
+                    for name in json_columns:
+                        if isinstance(row[name], str):
+                            row[name] = json.loads(row[name])
+                    yield row
     else:
         raise ValueError("Local datasets require JSON, JSONL, CSV, TSV, or Parquet")
 
 
 class DataPipeline:
-    def __init__(self, args, tokenizer, vocab):
+    def __init__(self, args, tokenizer, vocab, *, multiple=False):
         self.args, self.tokenizer, self.vocab = args, tokenizer, vocab
         self.stage_budget = args.data_buffer_budget_mib*1024**2//4
         self.manifest = None
@@ -334,7 +343,8 @@ class DataPipeline:
         source = Path(args.dataset_name)
         if args.dataset_format == "prepared":
             from .prepared import load_prepared
-            self.dataset, self.manifest, revision = load_prepared(args, self.processing)
+            self.dataset, self.manifest, revision = load_prepared(args, self.processing, multiple=multiple)
+            self.processing = self.manifest["processing"]
             self.remote_streaming = revision is not None and args.dataset_streaming
             self.source_count = self.manifest["records"]
             self.identity = digest([self.manifest, revision])
@@ -380,15 +390,26 @@ class DataPipeline:
         # Leave conservative room for Rust tokenization, Python token lists,
         # rendered chat text, and normalization of the same source record.
         raw_limit = self.stage_budget//64
+        fields = ("messages", "target", "verifier") if a.rl else (a.dataset_text_field, "tools", "chat_template_kwargs")
         source = (local_records(a.dataset_name, raw_limit) if Path(a.dataset_name).is_file() else
-                  replay(lambda: iter(self.dataset), fields=(a.dataset_text_field, "tools", "chat_template_kwargs"), **self.retry_options))
+                  replay(lambda: iter(self.dataset), fields=fields, **self.retry_options))
         for index, record in enumerate(source):
             if footprint(record) > raw_limit:
                 raise MemoryError(f"Raw tokenization requires a conservative {footprint(record)*64} byte allowance; stage budget is {self.stage_budget}")
-            yield raw_record(record, self.tokenizer, a, index)
+            if a.rl:
+                from .rl import prepare_prompt
+                try:
+                    yield prepare_prompt(record, self.tokenizer, a.max_sequence_length, self.vocab)
+                except (TypeError, ValueError, KeyError) as error:
+                    raise ValueError(f"RL row {index+1}: {error}") from error
+            else:
+                yield raw_record(record, self.tokenizer, a, index)
 
     def examples(self, epoch):
         a = self.args
+        if a.rl and not self.manifest:
+            yield from self.records()
+            return
         def normalized():
             pending, previous = 0, None
             for raw in self.records():
