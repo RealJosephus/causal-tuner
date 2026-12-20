@@ -13,8 +13,13 @@ from causal_tuner.prepare import prepare_dataset
 from causal_tuner.train import training_plan
 from causal_tuner.training.engine import Trainer, make_optimizer
 from causal_tuner.training.rl import advantages
-from causal_tuner.training.rollout import DecodeGraph, TextPolicy, cached_forward, generate
-from causal_tuner.verifiers import score, verify, validate_target
+from causal_tuner.training.rollout import (
+    DecodeGraph,
+    TextPolicy,
+    cached_forward,
+    generate,
+)
+from causal_tuner.verifiers import score, validate_target, verify
 
 
 def record(target="one", rule="exact_match", text="one"):
@@ -43,6 +48,39 @@ def test_scored_answer(reward):
             validate_target("scored_answer", [{"answers": ["x"], "reward": bad}])
 
 
+def test_substring_match():
+    rule = "substring_match"
+    target = {"groups": [["東京", "Tokyo"], ["大阪"], ["京都"], ["札幌"]], "count": 3}
+    validate_target(rule, target)
+    for text in ("東京、大阪、京都", "京都\n東京\n大阪", "I went to Tokyo, then 大阪 and 京都."):
+        assert score(rule, target, text, complete=False) == 1
+        assert verify(rule, target, text)
+    assert score(rule, target, "東京 (Tokyo), 東京") == 1 / 3
+    assert score(rule, target, "東京、大阪，还想去京", complete=False) == 2 / 3
+    assert not verify(rule, target, "東京、大阪")
+    assert score(rule, target, "東京、大阪、京都、札幌") == 1
+    assert score(rule, target, "tokyo") == 0
+    assert score(rule, target, "Not Tokyo.") == 1 / 3
+    assert score(rule, {"groups": [["a.b"]], "count": 1}, "axb") == 0
+    pair = {**target, "count": 2, "min_hits": 2}
+    validate_target(rule, pair)
+    assert score(rule, pair, "Tokyo and 東京") == 0
+    assert score(rule, pair, "大阪 or Tokyo", complete=False) == 1
+
+
+def test_invalid_substring_match_targets():
+    target = {"groups": [["red", "rouge"], ["blue"]], "count": 2}
+    invalid = [None, [], {}, {"groups": [["red"]]}, {"count": 1}, {**target, "unknown": 1}]
+    for groups in (None, [], ["red"], [[], ["blue"]], [["red"], [1]], [["red"], [" "]],
+                   [["red"], ["red"]], [["red", "red"], ["blue"]], [["a\rb"], ["blue"]]):
+        invalid.append({**target, "groups": groups})
+    for field in ("count", "min_hits"):
+        invalid.extend({**target, field: n} for n in (False, True, 0, -1, 3, 1.5, None))
+    for value in invalid:
+        with pytest.raises(ValueError):
+            validate_target("substring_match", value)
+
+
 def prepare(tmp_path, tokenizer, name, records, *, rl=True, flags=()):
     path = tmp_path / (name+".jsonl")
     path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
@@ -60,7 +98,8 @@ def test_native_prompt_roundtrip(tmp_path, tokenizer):
     from datasets import load_from_disk
     tokenizer.template += "{% if add_generation_prompt %}assistant {% endif %}"
     rows = [record(["one", "two"]), record("42", "numeric"), record({"get": {"name": "a"}}, "json_match"),
-            record({"numbers": [3, 3, 8], "goal": 48}, "expression")]
+            record({"numbers": [3, 3, 8], "goal": 48}, "expression"),
+            record({"groups": [["one", "1"], ["two"]], "count": 2}, "substring_match")]
     path = prepare(tmp_path, tokenizer, "rl", rows)
     ds = load_from_disk(path)
     assert set(ds.column_names) == {"prompt_ids", "verifier", "target"}
@@ -69,7 +108,7 @@ def test_native_prompt_roundtrip(tmp_path, tokenizer):
     assert [json.loads(r["target"]) for r in ds] == [r["target"] for r in rows]
     args, pipeline = mixed([path], tokenizer, "--no-shuffle")
     assert [b["_rl"][0]["target"] for b in pipeline.batches()] == [r["target"] for r in rows]
-    assert training_plan(args, pipeline)["steps"] == 4
+    assert training_plan(args, pipeline)["steps"] == len(rows)
     with pytest.raises(ValueError, match="context"):
         mixed([path], tokenizer, context=6)
     with pytest.raises(ValueError, match="RL row 1"):
@@ -169,18 +208,12 @@ def test_rewards_and_target_checks():
 
 
 def test_graded_rewards_are_opt_in():
-    assert score("short_answer", ["Paris", "巴黎"], "Paris") == 1
-    assert score("short_answer", ["Paris", "巴黎"], "PARIS.") == .75
-    assert score("short_answer", "[NO_EVIDENCE]", "[NO EVIDENCE].") == .75
-    assert score("short_answer", "Paris", "Paris is wrong") == 0
+    target = {"groups": [["Paris", "巴黎"]]}
+    validate_target("answer_groups", target)
+    assert score("answer_groups", target, "The answer is PARIS.") == 1
+    assert score("answer_groups", target, "我认为是巴黎。") == 1
+    assert score("answer_groups", target, "a Parisian") == 0
     assert score("exact_match", "Paris", "PARIS.") == 0
-    target = {"answer": "KIBA-745", "source": 3}
-    validate_target("short_answer", target)
-    assert verify("short_answer", target, "KIBA-745|3")
-    assert score("short_answer", target, "KIBA-745") == .5
-    assert not verify("short_answer", target, "KIBA-745")
-    for bad in ["KIBA-745|4", "KIBA-745 | 3 | 4", "The identifier (KIBA-745) is 70SF-51."]:
-        assert score("short_answer", target, bad) == 0
     items = {"count": 2, "items": ["one", "two", "three"]}
     validate_target("list_items", items)
     assert score("list_items", items, "two\none") == 1
@@ -188,21 +221,21 @@ def test_graded_rewards_are_opt_in():
     assert score("list_items", items, "one\nTwo") == .75
     for bad in ["one\nONE", "one\ntwo\nthree", "one\n\nthree", "one and two"]:
         assert score("list_items", items, bad) == 0
-    for rule, value in [("short_answer", {"answer": "ok", "source": False}),
+    for rule, value in [("answer_groups", {"groups": [["one"], ["ONE"]]}),
                         ("list_items", {"count": 2, "items": ["one", "ONE"]})]:
         with pytest.raises(ValueError):
             validate_target(rule, value)
 
 
 def test_history_is_only_prompt_context(tmp_path, tokenizer):
-    row = record("ONE", "short_answer", "two")
+    row = record({"groups": [["ONE"]]}, "answer_groups", "two")
     row["messages"][:0] = [{"role": "user", "content": "three"}, {"role": "assistant", "content": "one"}]
     path = prepare(tmp_path, tokenizer, "history", [row])
     _, pipeline = mixed([path], tokenizer)
     for epoch in (0, 1):
         decoded = next(pipeline.batches(epoch))["_rl"][0]
         assert decoded["prompt_ids"] == tokenizer.encode("user three </s> assistant one </s> user two </s>")
-        assert decoded["target"] == "ONE"
+        assert decoded["target"] == {"groups": [["ONE"]]}
 
 
 def small_model(config, *, device="cpu", flash=False):
@@ -240,7 +273,9 @@ def test_prefill_and_decode_match_independent_forwards(tiny_config, flash):
         torch.testing.assert_close(later[i, 0], expected[0, n], atol=tol, rtol=tol)
 
 
-@pytest.mark.parametrize("verifier,target,reward", [("exact_match", "one", 1.), ("short_answer", "ONE", .75)])
+@pytest.mark.parametrize("verifier,target,reward", [
+    ("exact_match", "one", 1.), ("answer_groups", {"groups": [["ONE"], ["four"]]}, .5),
+])
 def test_rloo_signed_gradient_and_skip(monkeypatch, tokenizer, tiny_config, args, verifier, target, reward):
     assert advantages([1, 0, 0]) == [1, -.5, -.5]
     model = small_model(tiny_config)
@@ -266,7 +301,7 @@ def test_rloo_signed_gradient_and_skip(monkeypatch, tokenizer, tiny_config, args
     for p, g in zip(params, expected_grads):
         torch.testing.assert_close(p.grad, g, atol=1e-6, rtol=1e-5)
     before = [p.clone() for p in params]
-    rows[0]["target"] = "three"
+    rows[0]["target"] = {"groups": [["three"]]} if verifier == "answer_groups" else "three"
     m = trainer.rl_update([{"_rl": rows}], policy, step=1, total_steps=2)
     assert m["optimizer_skipped"] and m["microbatches"] == 0
     for p, old in zip(params, before):
@@ -334,3 +369,116 @@ def test_graph_compaction_retains_each_live_prefix(tiny_config):
     actual = torch.cat((tokens[keep//2], follow[keep]), dim=1)
     expected = model({"input_ids": actual, "attention_mask": torch.ones_like(actual)})
     torch.testing.assert_close(last, expected[:, -1], rtol=.05, atol=.05)
+
+
+@pytest.mark.parametrize("count,budget,expected", [
+    (8, 1024, ((8, 104),)),
+    (8, 80, ((8, 10), (4, 20), (2, 40), (1, 104))),
+    (7, 45, ((7, 6), (3, 15), (1, 104))),
+    (8, 9, ((1, 104),)),
+    (1, 256, ((1, 104),)),
+])
+def test_sampling_shapes(args, count, budget, expected):
+    from causal_tuner.data.rl import sampling_shapes
+    args.rl_batch_size, args.rl_token_budget, args.rl_max_new_tokens = count, budget, 4
+    assert sampling_shapes(args, 100) == expected
+
+
+def test_automatic_sampling_limits_and_explicit_override():
+    from causal_tuner.data.rl import sampling_shapes
+    flags = ["--repo-id", "fixture", "--dataset-name", "fixture"]
+    assert parse_args(flags).rl_batch_size == 512
+    assert parse_args(flags).rl_token_budget == 131072
+    flags.extend(["--rl-token-budget", "131072", "--rl-max-new-tokens", "256"])
+    args = parse_args(flags + ["--rl-group-size", "4"])
+    assert args.rl_batch_size == 512
+    shapes = sampling_shapes(args, 131072)
+    assert shapes[:2] == ((256, 512), (128, 1024))
+    assert shapes[-1] == (1, 131328)
+    assert parse_args(flags + ["--rl-group-size", "8"]).rl_batch_size == 256
+    assert parse_args(flags + ["--rl-batch-size", "17"]).rl_batch_size == 17
+    for bad in (["--rl-group-size", "0"], ["--rl-batch-size", "0"], ["--rl-token-budget", "0"]):
+        with pytest.raises(SystemExit):
+            parse_args(flags + bad)
+
+
+def test_rl_token_budget_preserves_rows_and_resume(tmp_path, tokenizer):
+    from collections import Counter
+
+    from causal_tuner.data.rl import sampling_shapes
+    lengths = [6]*17 + [7]*9 + [16]*6 + [17]*3 + [36]*4 + [37, 76, 80, 100]
+    path = prepare(tmp_path, tokenizer, "lengths", [record(text="one "*(n-2)) for n in lengths])
+    args, pipe = mixed([path], tokenizer, "--rl-batch-size", "8", "--rl-token-budget", "80",
+                       "--rl-max-new-tokens", "4", "--gradient-accumulation-steps", "2",
+                       "--dataset-repeats", "2", "--num-train-epochs", "1")
+    assert pipe.max_prompt == max(lengths)
+    shapes = sampling_shapes(args, pipe.max_prompt)
+    batches = list(pipe.batches())
+    assert Counter(len(r["prompt_ids"]) for b in batches for r in b["_rl"]) == Counter(lengths*2)
+    assert {len(b["_rl"]) for b in batches} >= {1, 2, 4, 8}
+    for batch in batches:
+        rows = batch["_rl"]
+        width = max(len(r["prompt_ids"]) for r in rows) + 4
+        assert len(rows)*width <= 80 or len(rows) == 1
+        assert any(len(rows) <= b and width <= cap for b, cap in shapes)
+    skip = batches[0]["_accumulate"]
+    assert list(pipe.batches(skip=skip)) == batches[skip:]
+    plan = training_plan(args, pipe)
+    assert plan["batches"] == [len(batches)]
+    assert plan["steps"] == sum(1/b["_accumulate"] for b in batches)
+    with pytest.raises(SystemExit):
+        parse_args(["--repo-id", "fixture", "--dataset-name", "fixture", "--rl-token-budget", "-1"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_graph_shapes_share_storage_and_overwrite_prefixes(tokenizer, tiny_config, args):
+    pytest.importorskip("flash_attn")
+    cfg = copy.copy(tiny_config)
+    object.__setattr__(cfg, "head_dim", 32)
+    args.rl_batch_size, args.rl_group_size, args.rl_max_new_tokens = 4, 2, 4
+    args.rl_token_budget, args.attn_mechanism = 32, "flash_attention_2"
+    model = small_model(cfg, device="cuda", flash=True)
+    graph = TextPolicy(tokenizer, cfg, "cuda", args=args, max_prompt=36)
+    plain = TextPolicy(tokenizer, cfg, "cuda")
+    assert graph.graph_shapes == ((8, 8), (4, 16), (2, 40))
+    addresses = []
+    for width, count in [(4, 4), (36, 1), (12, 2), (3, 3), (35, 1)]:
+        prompts = [[3, 4]+[5+i]*(width-2) for i in range(count)]
+        torch.manual_seed(19)
+        expected = generate(model, plain, prompts, 2, 4)
+        torch.manual_seed(19)
+        assert generate(model, graph, prompts, 2, 4) == expected
+        assert graph.graph is not None
+        addresses.append(tuple(t.data_ptr() for pair in graph.graph.cache for t in pair))
+    assert len(set(addresses)) == 1 and len(graph._graphs) == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("sizes", [[64, 32, 24, 8], [48, 41, 12, 4]])
+@torch.no_grad()
+def test_packed_prefill_isolates_segments_and_cache(tiny_config, sizes):
+    pytest.importorskip("flash_attn")
+    from causal_tuner.training.rollout import _packed_prefill, allocate_cache
+    cfg = copy.copy(tiny_config)
+    object.__setattr__(cfg, "head_dim", 32)
+    model = small_model(cfg, flash=True, device="cuda")
+    count, width, group = len(sizes), 64, 3
+    ids = torch.randint(3, 32, (count, width), device="cuda")
+    lengths = torch.tensor(sizes, device="cuda", dtype=torch.int32)
+    positions = torch.arange(width, device="cuda").repeat(count, 1)
+    regular = allocate_cache(model, count*group, width+4)
+    packed = allocate_cache(model, count*group, width+4)
+    first = cached_forward(model, ids, positions, regular, group)
+    actual = _packed_prefill(model, ids, lengths, sizes, packed, group)
+    torch.testing.assert_close(actual, first[torch.arange(count), lengths-1], atol=.05, rtol=.05)
+    for pair in packed:
+        for tensor in pair:
+            for row, n in enumerate(sizes):
+                assert not tensor[row*group:(row+1)*group, n:].count_nonzero()
+    lengths = lengths.repeat_interleave(group)
+    tokens = torch.randint(3, 32, (count*group, 1), device="cuda")
+    pos = lengths[:, None].long()
+    a = cached_forward(model, tokens, pos, packed, 1, lengths)
+    b = cached_forward(model, tokens, pos, regular, 1, lengths)
+    torch.testing.assert_close(a, b, atol=.05, rtol=.05)

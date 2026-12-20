@@ -79,7 +79,7 @@ class Attention(nn.Module):
         self.v_proj = Projection(h, kv, bias=True, role="v_proj", **kwargs)
         self.o_proj = Projection(q, h, role="o_proj", **kwargs)
 
-    def forward(self, x, cosine, sine, segments, spans, attention_end, layout=None, *, residual=None, qat=None):
+    def project_qkv(self, x, cosine, sine, *, qat=None):
         b, s, _ = x.shape
         c, r = self.config, self.runtime
         q_shape = (b, s, c.num_attention_heads, c.head_dim)
@@ -100,6 +100,20 @@ class Attention(nn.Module):
         if qat is not None and qat.kv != "none":
             from .qat import cache_read
             k, v = cache_read(k, qat.kv), cache_read(v, qat.kv)
+        return q, k, v
+
+    def project_output(self, y, residual, *, qat=None):
+        from ..kernels.linear import can_fuse, project_group
+        y = y.flatten(2)
+        if qat is None and can_fuse(self.o_proj, y):
+            return project_group((self.o_proj,), y, self.runtime.projection_tile, residual=residual)[0]
+        fn = self.o_proj if qat is None else partial(self.o_proj, qat=qat)
+        output = tiled(fn, y, self.runtime.projection_tile, self.o_proj.parameters())
+        return output if residual is None else output+residual
+
+    def forward(self, x, cosine, sine, segments, spans, attention_end, layout=None, *, residual=None, qat=None):
+        r = self.runtime
+        q, k, v = self.project_qkv(x, cosine, sine, qat=qat)
         if r.attention == "vanilla":
             y = dense_reference(q, k, v, segments, attention_end)
         else:
@@ -108,11 +122,7 @@ class Attention(nn.Module):
                 if torch.cuda.memory_allocated(q.device)+workspace > r.gpu_budget_bytes:
                     raise MemoryError("Dense attention workspace exceeds the remaining GPU budget; choose an explicit memory configuration")
             y = flash_dense(q, k, v, spans, attention_end, layout=layout)
-        y = y.reshape(b, s, c.q_size)
-        if qat is None and can_fuse(self.o_proj, y):
-            return project_group((self.o_proj,), y, r.projection_tile, residual=residual)[0]
-        output = project(self.o_proj, y)
-        return output if residual is None else output+residual
+        return self.project_output(y, residual, qat=qat)
 
 
 class MLP(nn.Module):

@@ -4,6 +4,38 @@ from causal_tuner.modeling.model import RMSNorm
 from causal_tuner.modeling.rotary import rotary_values, rotate
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_varying_full_grids_reuse_kernels_and_preserve_tails(full_config, monkeypatch):
+    pytest.importorskip("triton")
+    from causal_tuner.kernels import launch
+    from causal_tuner.kernels.core_cuda import rotate_owned_qk
+    from causal_tuner.kernels.mlp_cuda import silu_multiply
+    assert launch.tail_bound(1024, 256) == 0
+    assert launch.tail_bound(1025, 256) == 1025
+    assert launch.tail_bound(2**31, 256) == 2**31
+    monkeypatch.setattr(launch, "_CACHE", {})
+    dim = full_config.head_dim
+    for rows in (128, 384, 512, 129):
+        positions = torch.arange(rows, device="cuda").long()[None]*123
+        cosine, sine = rotary_values(positions, full_config, torch.bfloat16)
+        q = torch.randn(1, rows, 4*dim, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, rows, dim, device="cuda", dtype=torch.bfloat16)
+        expected = [rotate(x.unflatten(-1, (-1, dim)), cosine, sine).flatten(2) for x in (q, k)]
+        rotate_owned_qk(q, k, cosine, sine, dim)
+        for actual, ref in zip((q, k), expected, strict=True):
+            torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+        g, u = (torch.randn(rows, 104, device="cuda", requires_grad=True) for _ in range(2))
+        y = silu_multiply(g, u)
+        ref = torch.nn.functional.silu(g)*u
+        torch.testing.assert_close(y, ref)
+        for a, b in zip(torch.autograd.grad(y.sum(), (g, u)), torch.autograd.grad(ref.sum(), (g, u)), strict=True):
+            torch.testing.assert_close(a, b)
+        if rows != 129:
+            names = [entry[0].__name__ for entry in launch._CACHE]
+            assert names.count("_position_values") == names.count("_owned_qk_rope") == 1
+            assert names.count("_activation") == 2
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("width", [32, 4096])
 def test_fused_rms_matches_torch_forward_backward(dtype, width):

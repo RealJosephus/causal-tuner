@@ -3,7 +3,8 @@
 import torch
 from torch.nn import functional as F
 
-from ..modeling.rotary import rotary_values, rotate
+from ..data.rl import sampling_shapes
+from ..modeling.rotary import rotary_values
 
 
 class TextPolicy:
@@ -12,10 +13,14 @@ class TextPolicy:
     def __init__(self, tokenizer, config, device, *, args=None, max_prompt=0):
         self.tokenizer = tokenizer
         self.prefill_budget = args.microbatch_token_budget if args is not None else 0
-        self.graph = self.graph_shape = None
+        self.pack_prefill = bool(args is not None and args.attn_mechanism == "flash_attention_2"
+                                 and args.quantization == "none" and torch.device(device).type == "cuda")
+        self.graph = self._pool = None
+        self.graph_shapes, self._graphs = (), {}
         if (args is not None and args.rl_cuda_graph and args.attn_mechanism == "flash_attention_2"
                 and args.quantization == "none" and torch.device(device).type == "cuda" and max_prompt):
-            self.graph_shape = (args.rl_batch_size * args.rl_group_size, max_prompt + args.rl_max_new_tokens)
+            self.graph_shapes = tuple((b*args.rl_group_size, capacity)
+                                      for b, capacity in sampling_shapes(args, max_prompt))
         self.eos = config.eos_ids
         self.vocab_size = len(tokenizer.get_vocab())
         self.stop = torch.zeros(self.vocab_size, dtype=torch.bool, device=device)
@@ -24,6 +29,20 @@ class TextPolicy:
     def head(self, model):
         # Exclude only alignment padding at the end of the weight table.
         return model.lm_head.weight[:self.vocab_size]
+
+    def decoder(self, model, shape):
+        """Only one batch is live. Reinterpret the same KV storage for each graph."""
+        if shape not in self._graphs:
+            if self._pool is None:
+                slots = max(count*capacity for count, capacity in self.graph_shapes)
+                self._pool = allocate_cache(model, 1, slots)
+            count, capacity = shape
+            def view(tensor):
+                return tensor[0, :count*capacity].unflatten(0, shape)
+            cache = [(view(keys), view(values)) for keys, values in self._pool]
+            self._graphs[shape] = DecodeGraph(model, count, capacity, cache=cache)
+        self.graph = self._graphs[shape]
+        return self.graph
 
 
 def _attention(q, k, v, cache, lengths, group_size, flash):
@@ -52,20 +71,59 @@ def _attention(q, k, v, cache, lengths, group_size, flash):
                                           enable_gqa=True).transpose(1, 2)
 
 
-def cached_forward(model, ids, positions, cache, group_size, lengths=None):
+def _packed_attention(q, k, v, cache, group_size, layout):
+    from flash_attn import flash_attn_varlen_func
+    offsets, maximum, slots = layout
+    # Scatter only real tokens into the independent contiguous decode slots.
+    n = slots.numel()//group_size
+    for dst, src in zip(cache, (k, v), strict=True):
+        dst.flatten(0, 1).index_copy_(0, slots, src[0, :n].repeat_interleave(group_size, dim=0))
+    return flash_attn_varlen_func(q[0], k[0], v[0], offsets, offsets, maximum, maximum, causal=True)[None]
+
+
+def _packed_prefill(model, ids, lengths, sizes, cache, group_size):
+    """Keep local positions and isolate prompts in one variable-length FA2 call."""
+    total = sum(sizes)
+    # Limit kernel specializations. The alignment tail is a separate, discarded
+    # segment. Small padding savings do not justify the per-layer cache scatter.
+    pad = (-total) % 128
+    if len(sizes) == 1 or 8*(total+pad) > 7*ids.numel():
+        return None
+    device = ids.device
+    offsets = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+    last = offsets[1:].long()-1
+    rows = torch.repeat_interleave(torch.arange(len(sizes), device=device), lengths, output_size=total)
+    positions = torch.arange(total, device=device)-offsets[rows]
+    stride = cache[0][0].size(1)
+    branches = rows[:, None]*group_size + torch.arange(group_size, device=device)
+    slots = (branches*stride+positions[:, None]).flatten()
+    tokens = ids[rows, positions]
+    if pad:
+        offsets = F.pad(offsets, (0, 1), value=total+pad)
+        tokens = F.pad(tokens, (0, pad), value=model.config.pad_token_id)
+        positions = F.pad(positions, (0, pad))
+    layout = offsets, max(max(sizes), pad), slots
+    hidden = cached_forward(model, tokens[None], positions[None], cache, group_size, packed=layout)
+    return hidden[0, last]
+
+
+def cached_forward(model, ids, positions, cache, group_size, lengths=None, *, packed=None):
     """Prompt prefill or one incremental token. Positions are local to each branch."""
     c, r = model.config, model.runtime
     cosine, sine = rotary_values(positions, c, r.compute_dtype)
     x = model.model.embed_tokens(ids).to(r.compute_dtype)
+    tile = 4096 if r.mlp_tile is None and ids.numel() >= 32768 else r.mlp_tile
     for layer, state in zip(model.model.layers, cache, strict=True):
         a = layer.self_attn
-        h = layer.input_layernorm(x)
-        q = rotate(a.q_proj(h).unflatten(-1, (c.num_attention_heads, c.head_dim)), cosine, sine)
-        k = rotate(a.k_proj(h).unflatten(-1, (c.num_key_value_heads, c.head_dim)), cosine, sine)
-        v = a.v_proj(h).unflatten(-1, (c.num_key_value_heads, c.head_dim))
-        y = _attention(q, k, v, state, lengths, group_size, r.attention == "flash_attention_2")
-        x = x + a.o_proj(y.flatten(2))
-        x = layer.mlp(layer.post_attention_layernorm(x), residual=x)
+        q, k, v = a.project_qkv(layer.input_layernorm(x), cosine, sine)
+        if packed is None:
+            y = _attention(q, k, v, state, lengths, group_size, r.attention == "flash_attention_2")
+        else:
+            y = _packed_attention(q, k, v, state, group_size, packed)
+        del q, k, v
+        x = a.project_output(y, x)
+        del y
+        x = layer.mlp(layer.post_attention_layernorm(x), residual=x, tile=tile)
     return model.model.norm(x)
 
 
@@ -79,7 +137,7 @@ def allocate_cache(model, count, capacity):
         if r.gpu_budget_bytes is not None:
             free = min(free, r.gpu_budget_bytes-allocated)
         if need > free:
-            raise MemoryError(f"RL KV cache needs {need/1024**3:.2f} GiB. Lower rl_batch_size or rl_group_size.")
+            raise MemoryError(f"RL KV cache needs {need/1024**3:.2f} GiB. Lower rl_token_budget or rl_group_size.")
     shape = (count, capacity, c.num_key_value_heads, c.head_dim)
     return [tuple(torch.zeros(shape, device=device, dtype=r.compute_dtype)
                   for _ in range(2)) for _ in model.model.layers]
@@ -139,23 +197,23 @@ class DecodeGraph:
 def generate(model, policy, prompts, group_size, max_new_tokens):
     device = model.lm_head.weight.device
     c = model.config
-    width = max(map(len, prompts))
-    if not min(map(len, prompts)) or width + max_new_tokens > c.max_position_embeddings:
+    sizes = list(map(len, prompts))
+    width = max(sizes)
+    if not min(sizes) or width + max_new_tokens > c.max_position_embeddings:
         raise ValueError("Prompt plus completion exceeds the model context")
-    if policy.graph_shape:
+    b = len(prompts)
+    shape = next((s for s in policy.graph_shapes
+                  if b*group_size <= s[0] and width+max_new_tokens <= s[1]), None)
+    if shape:
         # Bound the number of shape-specialized prefill kernels. Extra right
         # padding does not enter the causal prefix or the cache sequence length.
-        capacity = min(c.max_position_embeddings, policy.graph_shape[1]) - max_new_tokens
+        capacity = min(c.max_position_embeddings, shape[1]) - max_new_tokens
         width = max(width, min((width+15)//16*16, capacity))
-    b = len(prompts)
     tokens = torch.tensor([p + [c.pad_token_id]*(width-len(p)) for p in prompts], device=device)
-    lengths = torch.tensor(list(map(len, prompts)), dtype=torch.int32, device=device)
+    lengths = torch.tensor(sizes, dtype=torch.int32, device=device)
     graph = None
-    if (policy.graph_shape and policy.graph_shape[0] >= b*group_size
-            and width+max_new_tokens <= policy.graph_shape[1] and max_new_tokens > 1):
-        if policy.graph is None:
-            policy.graph = DecodeGraph(model, *policy.graph_shape)
-        graph = policy.graph.fit(b*group_size)
+    if shape and max_new_tokens > 1:
+        graph = policy.decoder(model, shape).fit(b*group_size)
     cache = graph.cache if graph else allocate_cache(model, b*group_size, width+max_new_tokens)
     # Bound prefill activations even when a large decode batch has long
     # prompts. Every chunk writes directly into its own branch slots.
@@ -165,6 +223,12 @@ def generate(model, policy, prompts, group_size, max_new_tokens):
         part = tokens[offset:offset+chunk]
         start, stop = offset*group_size, (offset+len(part))*group_size
         slots = [(k[start:stop], v[start:stop]) for k, v in cache]
+        if policy.pack_prefill:
+            packed = _packed_prefill(model, part, lengths[offset:offset+chunk], sizes[offset:offset+chunk],
+                                     slots, group_size)
+            if packed is not None:
+                last_rows.append(packed)
+                continue
         positions = torch.arange(width, device=device).expand(len(part), -1).contiguous()
         hidden = cached_forward(model, part, positions, slots, group_size)
         last_rows.append(hidden[torch.arange(len(part), device=device), lengths[offset:offset+chunk]-1])

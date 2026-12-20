@@ -1,13 +1,14 @@
 """Deterministic CPU rewards for text responses and decoded JSON targets."""
 import ast
-from collections import Counter
-from decimal import Decimal
-from fractions import Fraction
 import json
 import operator
 import re
 import unicodedata
+from collections import Counter
+from decimal import Decimal
+from fractions import Fraction
 
+from . import text_rewards
 
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
@@ -81,19 +82,43 @@ def valid_scored_answers(target):
     return True
 
 
+def valid_substring_match(target):
+    if not isinstance(target, dict) or set(target) - {"groups", "count", "min_hits"}:
+        return False
+    groups, count, minimum = target.get("groups"), target.get("count"), target.get("min_hits", 1)
+    if (not isinstance(groups, list) or type(count) is not int or type(minimum) is not int
+            or not 1 <= minimum <= count <= len(groups)):
+        return False
+    seen = set()
+    for group in groups:
+        if not isinstance(group, list) or not strings(group):
+            return False
+        for word in group:
+            if word in seen or "\r" in word:
+                return False
+            seen.add(word)
+    return True
+
+
 def validate_target(verifier, target):
     """Fail on a malformed task before generating any responses."""
     refs = target if isinstance(target, list) else [target]
     if verifier == "exact_match":
         valid = strings(refs)
+    elif verifier == "substring_match":
+        valid = valid_substring_match(target)
+    elif verifier == "answer_groups":
+        valid = text_rewards.valid_groups(target)
+    elif verifier == "paired_items":
+        valid = text_rewards.valid_pairs(target)
+    elif verifier == "choice_parts":
+        valid = text_rewards.valid_choices(target)
+    elif verifier == "time_plan":
+        valid = text_rewards.valid_schedule(target)
+    elif verifier == "graph_solution":
+        valid = text_rewards.valid_graph(target)
     elif verifier == "scored_answer":
         valid = valid_scored_answers(target)
-    elif verifier == "short_answer":
-        if isinstance(target, dict):
-            valid = (set(target) == {"answer", "source"} and type(target["source"]) is int
-                     and target["source"] > 0 and strings([target["answer"]]) and "|" not in target["answer"])
-        else:
-            valid = strings(refs)
     elif verifier == "list_items":
         valid = (isinstance(target, dict) and set(target) == {"items", "count"}
                  and type(target["count"]) is int and isinstance(target["items"], list)
@@ -120,30 +145,6 @@ def fold(text):
     return " ".join(unicodedata.normalize("NFC", text).casefold().split())
 
 
-def short_answer(target, text):
-    """Compare the complete answer. A wrong source or extra claim earns nothing."""
-    weight = 1.
-    if isinstance(target, dict):
-        body, sep, number = text.partition("|")
-        if sep:
-            if number.strip() != str(target["source"]):
-                return 0.
-        else:
-            weight = .5
-        text, target = body.strip(), target["answer"]
-    refs = target if isinstance(target, list) else [target]
-    if text in refs:
-        return weight
-    if len(text.splitlines()) != 1:
-        return 0.
-    answer = fold(text)
-    if answer.endswith((".", "。")):
-        answer = answer[:-1].rstrip()
-    if target == "[NO_EVIDENCE]":
-        return .75 if re.fullmatch(r"\[no[ _-]evidence\]", answer) else 0.
-    return .75 * weight if answer and any(answer == fold(v) for v in refs) else 0.
-
-
 def list_items(target, text):
     """Unordered selection without duplicate items or unbounded guesses."""
     count = target["count"]
@@ -160,11 +161,35 @@ def list_items(target, text):
     return .75 * len(answers & expected) / count
 
 
-def score(verifier, target, response, *, complete=True):
-    """Return a bounded reward. The original binary verifiers keep their semantics."""
+def substring_match(target, text):
+    """Count each group of literal alternatives once, including in truncated prose."""
+    count = target["count"]
+    hits = 0
+    for group in target["groups"]:
+        if any(word in text for word in group):
+            hits += 1
+            if hits == count:
+                return 1.
+    return hits / count if hits >= target.get("min_hits", 1) else 0.
+
+
+def score(verifier, target, response, *, complete=True, prompt=None):
+    """Return a bounded reward for a decoded response."""
     if not isinstance(response, str) or len(response) > 4096 or not response.strip():
         return 0.
     text = response.strip().replace("\r\n", "\n").replace("\r", "\n")
+    if verifier == "substring_match":
+        return substring_match(target, text)
+    if verifier == "answer_groups":
+        return text_rewards.answer_groups(target, text, complete, prompt)
+    if verifier == "paired_items":
+        return text_rewards.paired_items(target, text)
+    if verifier == "choice_parts":
+        return text_rewards.choice_parts(target, text)
+    if verifier == "time_plan":
+        return text_rewards.time_plan(target, text)
+    if verifier == "graph_solution":
+        return text_rewards.graph_solution(target, text)
     if verifier == "scored_answer":
         if not complete or len(text.splitlines()) != 1:
             return 0.
@@ -173,16 +198,14 @@ def score(verifier, target, response, *, complete=True):
             if key in map(answer_key, group["answers"]):
                 return float(group["reward"])
         return 0.
-    if verifier == "short_answer":
-        return short_answer(target, text)
     if verifier == "list_items":
         return list_items(target, text)
     return float(binary(verifier, target, text))
 
 
-def verify(verifier, target, response):
+def verify(verifier, target, response, *, prompt=None):
     """Only a full score counts as a successful response."""
-    return score(verifier, target, response) == 1.
+    return score(verifier, target, response, prompt=prompt) == 1.
 
 
 def binary(verifier, target, text):

@@ -8,6 +8,11 @@ import triton.language as tl
 _CACHE = {}
 
 
+def tail_bound(elements, block):
+    """Zero denotes a full, 32-bit grid whose kernels can skip tail masking."""
+    return elements if elements % block or elements+block > 2**31 else 0
+
+
 @triton.jit
 def element_indices(N: tl.constexpr, BLOCK: tl.constexpr):
     # Include the masked tail in the bound; widen before multiplying the program ID.

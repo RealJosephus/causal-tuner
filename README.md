@@ -76,6 +76,7 @@ Warmup starts at zero and counts completed optimizer updates. It must fit within
 Prepare each source separately. Pass `--rl` to `causal-tune-prepare` for prompts that have a machine-checkable answer. The input needs three fields per row.
 
 ```jsonl
+{"messages":[{"role":"user","content":"Mira took the bus to Rome. Where did she go and how did she get there?"}],"target":{"groups":[["Rome","Roma"],["bus"]]},"verifier":"answer_groups"}
 {"messages":[{"role":"user","content":"What is 7 times 6? Answer with the number."}],"target":"42","verifier":"numeric"}
 {"messages":[{"role":"user","content":"Give one primary color in the RGB model, in lowercase."}],"target":["red","green","blue"],"verifier":"exact_match"}
 {"messages":[{"role":"user","content":"Return a JSON object with the key count and integer value three."}],"target":{"count":3},"verifier":"json_match"}
@@ -90,13 +91,13 @@ causal-tune-prepare --repo-id /models/base-model --rl \
   --output-dir /data/prompts
 
 causal-tune --repo-id /models/base-model --dataset-format prepared \
-    --dataset-name /data/prompts --rl-batch-size 64 --rl-group-size 2 \
+  --dataset-name /data/prompts --rl-group-size 2 \
   --rl-max-new-tokens 64 --save-optimizer-state --output-dir run-rl
 
 causal-tune --repo-id /models/base-model --dataset-format prepared \
   --dataset-name /data/prompts /data/more-prompts /data/packed-sft \
   --dataset-repeats 2 2 1 \
-    --rl-batch-size 64 --total-batch-size 1 --gradient-accumulation-steps 2 \
+  --total-batch-size 1 --gradient-accumulation-steps 2 \
   --num-train-epochs 1 --save-optimizer-state --output-dir run-mixed
 ```
 
@@ -106,20 +107,49 @@ Multiple prepared sources can also be supplied by repeating `--dataset-name`. Th
 
 The trainer uses on-policy RLOO on the current weights. A batch groups prompts from one source by verifier and approximate length. Prefill runs once per prompt. Independent responses share the initial prompt state and then use separate KV cache slots. Sampling uses temperature 1, all tokenizer IDs including modality tokens, and no truncation of the probability distribution. The output stops at the first configured EOS or the generation limit. Weight-table padding beyond the tokenizer is excluded from both sampling and policy loss. FA2 runs can reuse a CUDA graph for incremental decoding on unquantized weights. Use `--no-rl-cuda-graph` to disable it.
 
-The same `--microbatch-token-budget` that bounds gradient packs also chunks padded prefill work. For large batches the decoder reuses the KV buffers across graph sizes, compacting live responses as others finish. Graph memory scales with `rl_batch_size × rl_group_size × (longest_prompt + rl_max_new_tokens)`. Reduce the RL batch size if memory is tight during SFT replay.
+The same `--microbatch-token-budget` that bounds gradient packs also chunks padded prefill work. For large batches the decoder reuses the KV buffers across graph sizes, compacting live responses as others finish. Cached graph storage stays allocated during SFT updates.
+
+#### Mixing short and long prompts
+
+Sampling adapts to prompt length by default. The positive `--rl-token-budget` defaults to 131,072. For example, the following training arguments support short questions and long documents from one prepared source.
+
+```bash
+causal-tune --repo-id /models/base-model --dataset-format prepared \
+  --dataset-name /data/prompts --rl-token-budget 131072 \
+  --rl-group-size 4 --rl-max-new-tokens 256 \
+  --output-dir run-rl-lengths
+```
+
+The planner halves concurrency until `count × (longest prompt in the batch + generation limit)` fits the budget. It starts at up to 512 prompts or 2,048 concurrent responses, whichever allows fewer prompts, and always permits one complete group. Use `--rl-batch-size` to override this starting count. A single oversized prompt runs alone and still needs enough device and host memory. The example allows up to 256 prompts of 256 tokens, 128 prompts of 768 tokens, 8 prompts of 16,128 tokens, or one 131,072-token prompt. Preparation must allow the longest prompt, including its chat template.
+
+On unquantized CUDA FA2 runs, prefill packs uneven prompts into isolated variable-length segments when this saves at least one eighth of the padded positions after alignment. Each prompt starts at position zero. Prompts with similar lengths keep the dense path when packing would save little.
+
+All decode graphs reuse one KV allocation. Its capacity in token slots is at most `rl_group_size × max(rl_token_budget, longest_prompt + rl_max_new_tokens)`. The budget counts positions before branching and excludes weights, gradients, activations and other workspaces. With `--no-rl-cuda-graph`, the same planner applies and each sampling batch releases its KV storage before trajectory training.
+
+Changing the budget or generation limit can change update membership and step counts. Gradient accumulation still counts batches, and every prompt keeps all its candidates. Use the same settings on resume. This is separate from SFT packing and from `--microbatch-token-budget`, which can combine independent trajectories after scoring. It never splits a single long context.
 
 The [local verifiers](src/causal_tuner/verifiers.py) score the decoded response up to the first EOS or the configured limit, excluding the EOS marker. They trim outer whitespace, normalize line endings and never execute generated code. The row selects the rule.
 
 | Verifier | Target and reward |
 |---|---|
 | `exact_match` | A string or list of complete alternatives. Exact matches earn 1. |
+| `substring_match` | For `{"groups":[["Tokyo","東京"],["Kyoto","京都"]],"count":2}`, each group earns credit once if any of its literal, case-sensitive strings occurs anywhere in the response, including a truncated response. Reward is the number of matched groups divided by `count`, capped at 1. Optional `min_hits` (default 1) sets the threshold below which reward is zero. |
 | `numeric` | A decimal string. A single equal decimal value earns 1. |
 | `json_match` | An object or list of object alternatives. Matching values, keys and types earn 1. Duplicate keys are invalid. |
 | `expression` | An object with `numbers` and `goal`. Exact operand counts and a correct arithmetic result earn 1. Uses rational arithmetic. |
-| `short_answer` | A string or list of alternatives. Exact answers earn 1. Whole answers equivalent after case, spacing or terminal period normalization earn 0.75. The marker `[NO_EVIDENCE]` also accepts a space or hyphen in place of its underscore for partial credit. |
-| `short_answer` with a source | For `{"answer":"Lima","source":2}`, return `Lima \| 2`. Omitting the source halves credit. A wrong source earns 0. |
+| `answer_groups` | Each requested fact has its own list of aliases. Reward is the fraction of groups found in prose. Optional `"numbered":true` binds explicit numbers to their questions. An unnumbered answer can still earn full credit. |
+| `paired_items` | For `[["Mira","Rome"],["Sam","Lima"]]`, each key needs its own value before the next key, newline or semicolon. Swapped values earn no credit. |
+| `choice_parts` | Each alternative is a list of fields. The set of all recognized fields must match one complete alternative. |
+| `time_plan` | A list of events such as `[{"starts":[540,600],"duration":30}]` uses minutes after midnight. Read clock times in task order and check allowed starts, end times if supplied, and overlap. |
+| `graph_solution` | `{"vertices":3,"edges":[[0,2],[1,2]]}` accepts any valid topological order. Adding `"colors":2` requires one color per vertex, numbered from 1, with distinct colors on each edge. |
 | `scored_answer` | A list of groups such as `[{"answers":["blue","red"],"reward":1},{"answers":["green"],"reward":0.4}]`. Each group supplies its own reward in [0, 1]. Single-line whole answers ignore case, spacing, curly apostrophes and a final period. Groups must be disjoint after normalization. Unmatched or truncated responses earn 0. |
 | `list_items` | For `{"items":["red","blue","green"],"count":2}`, give two distinct items on separate lines, in either order. A complete exact set earns 1. Otherwise credit is 0.75 times the number of matching items divided by the requested count. Duplicate items, blank lines and excess guesses earn 0. |
+
+Use `answer_groups` for several questions about the same passage. Each mention earns credit once. Matching normalizes Unicode width, case, apostrophes and whitespace and checks word and decimal boundaries. The trainer rejects whole prompt echoes and long verbatim passage copies except for an exact reference. These rules check lexical matches and cannot reliably detect negation or wrongly assigned facts in unlabeled prose.
+
+A single fact can specify `"abstain":{"answers":["I don't know"],"reward":0.5}`. Only a complete, standalone refusal earns that reward. A correct factual mention can earn credit before EOS. With RLOO, half credit gives zero advantage only when the other candidates average 0.5.
+
+For `substring_match`, supply nonempty groups of unique strings with `1 <= min_hits <= count <= len(groups)`. Matches can overlap and include quoted or negated mentions. Choose unambiguous alternatives and leave out strings that the model could copy from the prompt.
 
 Other responses earn zero. `rl_reward` is the mean sampled reward and `rl_success_rate` is the fraction earning 1. Keep targets and verifiers consistent when preparing multiple sources. All supplied chat history stays in the prompt on every pass and is excluded from the policy loss. To change datasets between runs, start the next run from a [merged model](#merge-an-adapter) with a fresh output directory and optimizer.
 

@@ -6,7 +6,7 @@ import math
 import random
 
 from .pipeline import DataPipeline, collate, compact, digest, footprint, normalize
-from .rl import decode_prompt
+from .rl import decode_prompt, sampling_shapes
 
 
 def training_pipeline(args, tokenizer, vocab, context):
@@ -47,6 +47,7 @@ class PreparedMix:
             table = source.dataset.data
             sizes = pc.list_value_length(table.column("prompt_ids"))
             groups = defaultdict(list)
+            shapes = sampling_shapes(args, source.processing["max_sequence_length"])
             for row, (rule, length) in enumerate(zip(table.column("verifier"), sizes, strict=True)):
                 n = length.as_py()
                 if not n or n > source.processing["max_sequence_length"]:
@@ -54,13 +55,17 @@ class PreparedMix:
                 if n + args.rl_max_new_tokens > context:
                     raise ValueError(f"RL prompt at row {row+1} exceeds the model context limit")
                 self.max_prompt = max(self.max_prompt, n)
-                groups[rule.as_py(), self._bucket(n)].append(row)
-            self.pools.extend((index, rows, args.rl_batch_size) for rows in groups.values())
+                batch = next(b for b, capacity in shapes if n + args.rl_max_new_tokens <= capacity)
+                groups[rule.as_py(), batch, self._bucket(n)].append(row)
+            self.pools.extend((index, rows, batch) for (_, batch, _), rows in groups.items())
 
     @staticmethod
     def _bucket(n):
         # Keep short QA batches tight and long-tail batches full.
         width = 32 if n <= 128 else 128
+        if n > 2048:
+            # Eight bins per doubling avoid sparse tails on long documents.
+            width = 1 << ((n-1).bit_length()-4)
         return ((n-1)//width+1)*width
 
     def _groups(self, epoch):

@@ -4,25 +4,26 @@ import torch
 import triton
 import triton.language as tl
 from .linear import materialize, forward_linear, input_gradient, parameter_gradients, projection_parameters
-from .launch import launch, element_indices
+from .launch import launch, element_indices, tail_bound
 
 
 @triton.jit
 def _activation(G, U, H, DG, DU, N: tl.constexpr, BACKWARD: tl.constexpr, RECONSTRUCT: tl.constexpr, BLOCK: tl.constexpr):
     offsets = element_indices(N, BLOCK)
-    raw = tl.load(G+offsets, offsets < N, 0)
+    valid = (N == 0) | (offsets < N)
+    raw = tl.load(G+offsets, valid, 0)
     gate = raw.to(tl.float32)
-    up = tl.load(U+offsets, offsets < N, 0).to(tl.float32)
+    up = tl.load(U+offsets, valid, 0).to(tl.float32)
     sigmoid = tl.sigmoid(gate)
     activated = (gate*sigmoid).to(raw.dtype).to(tl.float32)
     if BACKWARD:
-        grad = tl.load(H+offsets, offsets < N, 0).to(tl.float32)
+        grad = tl.load(H+offsets, valid, 0).to(tl.float32)
         product_grad = (grad*up).to(raw.dtype).to(tl.float32)
         dgate = product_grad*(sigmoid*(1+gate*(1-sigmoid)))
-        tl.store(DG+offsets, dgate, offsets < N)
-        tl.store(DU+offsets, grad*activated, offsets < N)
+        tl.store(DG+offsets, dgate, valid)
+        tl.store(DU+offsets, grad*activated, valid)
     if RECONSTRUCT:
-        tl.store(H+offsets, activated*up, offsets < N)
+        tl.store(H+offsets, activated*up, valid)
 
 
 def activation(gate, up, gradient=None, *, out=None):
@@ -31,7 +32,7 @@ def activation(gate, up, gradient=None, *, out=None):
     elif out is None:
         out = torch.empty_like(gate)
     launch(_activation, (triton.cdiv(gate.numel(), 1024),),
-        gate, up, out, gate, up, N=gate.numel(), BACKWARD=gradient is not None, RECONSTRUCT=True, BLOCK=1024)
+        gate, up, out, gate, up, N=tail_bound(gate.numel(), 1024), BACKWARD=gradient is not None, RECONSTRUCT=True, BLOCK=1024)
     return out
 
 
@@ -47,7 +48,7 @@ class _SiLUMultiply(torch.autograd.Function):
         gate, up = ctx.saved_tensors
         dg, du = torch.empty_like(gate), torch.empty_like(up)
         launch(_activation, (triton.cdiv(gate.numel(), 1024),), gate, up, grad.contiguous(), dg, du,
-               N=gate.numel(), BACKWARD=True, RECONSTRUCT=False, BLOCK=1024)
+               N=tail_bound(gate.numel(), 1024), BACKWARD=True, RECONSTRUCT=False, BLOCK=1024)
         return dg, du
 
 

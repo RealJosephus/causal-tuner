@@ -5,6 +5,24 @@ import json
 from ..verifiers import validate_target
 
 
+def sampling_shapes(args, max_prompt):
+    """Widest batches first. Each capacity includes room for all generated tokens.
+
+    The data planner and decoder use the same shapes. Halving concurrency
+    bounds the number of graph captures independently of the length histogram.
+    """
+    count, budget = args.rl_batch_size, args.rl_token_budget
+    limit = max_prompt + args.rl_max_new_tokens
+    shapes = []
+    while True:
+        capacity = limit if count == 1 else min(limit, budget//count)
+        if capacity > args.rl_max_new_tokens:
+            shapes.append((count, capacity))
+        if capacity == limit:
+            return tuple(shapes)
+        count //= 2
+
+
 def validate_prompt(ids, limit, vocab):
     if (not isinstance(ids, list) or not 0 < len(ids) <= limit
             or any(type(i) is not int or not 0 <= i < vocab for i in ids)):

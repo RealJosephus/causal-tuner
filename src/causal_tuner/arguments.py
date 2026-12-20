@@ -75,8 +75,11 @@ def validate(a, *, prepare=False):
         if a.packing or a.assistant_only_loss or a.last_assistant_only_loss or a.endprompt_enable:
             raise ValueError("RL prompts cannot use SFT packing, assistant loss masks or EndPrompt")
         a.dataset_text_field = "messages"
-    if a.rl_group_size < 2 or a.rl_batch_size < 1 or a.rl_max_new_tokens < 1:
+    if a.rl_group_size < 2 or (a.rl_batch_size is not None and a.rl_batch_size < 1) or a.rl_max_new_tokens < 1:
         raise ValueError("RL needs at least two responses, a positive batch size and a positive generation limit")
+    if a.rl_batch_size is None:
+        # Bound the independent vocabulary projections even for very short prompts.
+        a.rl_batch_size = min(512, max(1, 2048//a.rl_group_size))
     for name, value in vars(a).items():
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"{name} must be finite")
@@ -105,7 +108,7 @@ def validate(a, *, prepare=False):
         raise ValueError("FP32 compute requires the small-shape vanilla backend; FlashAttention 2 requires BF16")
     for name in ("max_sequence_length", "total_batch_size", "gradient_accumulation_steps", "lora_rank", "loss_token_budget",
                  "remat_group_size", "streaming_shuffle_buffer", "packing_batch_size", "logging_steps", "data_buffer_budget_mib",
-                 "learning_rate", "adam_epsilon", "host_memory_budget_gib",
+                 "learning_rate", "adam_epsilon", "host_memory_budget_gib", "rl_token_budget",
                  "checkpoint_host_budget_gib", "pinned_memory_budget_gib", "hf_retry_initial_delay", "hf_retry_max_delay"):
         if getattr(a, name) <= 0:
             raise ValueError(f"{name} must be positive")

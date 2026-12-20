@@ -2,8 +2,6 @@
 
 from dataclasses import dataclass
 
-import torch
-
 from ..data.pipeline import collate, compact, footprint
 from ..verifiers import score
 from .rollout import generate
@@ -69,10 +67,11 @@ def rollout_batches(model, policy, args, batches, stats):
         for i, row in enumerate(rows):
             group = responses[i*size:(i+1)*size]
             rewards = []
+            prompt = policy.tokenizer.decode(row["prompt_ids"]) if row["verifier"] == "answer_groups" else None
             for response in group:
                 eos = response[-1] in policy.eos
                 text = policy.tokenizer.decode(response[:-1] if eos else response)
-                reward = score(row["verifier"], row["target"], text, complete=eos)
+                reward = score(row["verifier"], row["target"], text, complete=eos, prompt=prompt)
                 if not 0 <= reward <= 1:
                     raise ValueError("An RL reward must be finite and in [0, 1]")
                 rewards.append(reward)

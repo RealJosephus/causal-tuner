@@ -4,25 +4,26 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
-from .launch import launch, element_indices
+from .launch import launch, element_indices, tail_bound
 
 
 @triton.jit
 def _position_values(POSITIONS, INVERSE, COSINE, SINE, N: tl.constexpr, HALF: tl.constexpr, BLOCK: tl.constexpr):
     indices = element_indices(N, BLOCK)
-    position = tl.load(POSITIONS+indices//HALF, indices < N, 0).to(tl.float32)
+    valid = (N == 0) | (indices < N)
+    position = tl.load(POSITIONS+indices//HALF, valid, 0).to(tl.float32)
     inverse = tl.load(INVERSE+indices % HALF).to(tl.float32)
     angle = position*inverse
     # Full-range argument reduction is required for long logical positions.
-    tl.store(COSINE+indices, libdevice.cos(angle), indices < N)
-    tl.store(SINE+indices, libdevice.sin(angle), indices < N)
+    tl.store(COSINE+indices, libdevice.cos(angle), valid)
+    tl.store(SINE+indices, libdevice.sin(angle), valid)
 
 
 def position_values(positions, inverse, dtype):
     cosine = torch.empty((*positions.shape, len(inverse)), device=positions.device, dtype=dtype)
     sine = torch.empty_like(cosine)
     launch(_position_values, (triton.cdiv(cosine.numel(), 256),), positions.contiguous(), inverse, cosine, sine,
-           N=cosine.numel(), HALF=len(inverse), BLOCK=256)
+           N=tail_bound(cosine.numel(), 256), HALF=len(inverse), BLOCK=256)
     return cosine, sine
 
 
@@ -170,7 +171,7 @@ def _owned_qk_rope(Q, K, C, S, ROWS: tl.constexpr, Q_HEADS: tl.constexpr, K_HEAD
     pairs = (tl.program_id(0)//heads).to(coordinate_type)*BLOCK+tl.arange(0, BLOCK)
     head = tl.program_id(0) % heads
     token, channel = pairs//ACTIVE, pairs % ACTIVE
-    valid = pairs < ROWS*ACTIVE
+    valid = (ROWS == 0) | (pairs < ROWS*ACTIVE)
     cosine = tl.load(C+pairs, valid, 0).to(tl.float32)
     sine = tl.load(S+pairs, valid, 0).to(tl.float32)
     # Keep logical divisions narrow; widen only the final storage addresses.
@@ -192,10 +193,14 @@ def rotate_owned_qk(query, key, cosine, sine, head_dim):
     """Rotate newly allocated projection outputs before exposing them to autograd."""
     rows, active = query.numel()//query.shape[-1], cosine.shape[-1]
     q_heads, k_heads = query.shape[-1]//head_dim, key.shape[-1]//head_dim
+    # Full grids can reuse one specialization only if the physical Q/K
+    # addresses also fit narrow indices, including inactive rotary channels.
+    wide = (rows+256//active)*max(q_heads, k_heads)*head_dim > 2**31
+    bound = rows if wide or tail_bound(rows*active, 256) else 0
     # Flatten the grid to avoid CUDA's 65,535 limit on its second dimension.
     # Adjacent heads still share positions and the small trigonometric tile.
     launch(_owned_qk_rope, (max(q_heads, k_heads)*triton.cdiv(rows*active, 256),),
-        query, key, cosine, sine, ROWS=rows, Q_HEADS=q_heads, K_HEADS=k_heads,
+        query, key, cosine, sine, ROWS=bound, Q_HEADS=q_heads, K_HEADS=k_heads,
         DIM=head_dim, ACTIVE=active, BLOCK=256, enable_fp_fusion=False)
 
 

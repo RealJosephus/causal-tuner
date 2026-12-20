@@ -92,9 +92,14 @@
     "help": "Prepare text prompts with target and verifier for on-policy RL."
   },
   "rl_batch_size": {
-    "default": 64,
+    "default": null,
     "type": "int",
-    "help": "Prompts per RL sampling batch, independent of SFT total_batch_size."
+    "help": "Optional maximum prompts per RL sampling batch. Automatic sizing allows up to 512 prompts and 2048 concurrent responses, always permitting one complete group."
+  },
+  "rl_token_budget": {
+    "default": 131072,
+    "type": "int",
+    "help": "Target padded prompt plus generation slots per RL batch before multiplying by rl_group_size. Oversized prompts run alone."
   },
   "rl_group_size": {
     "default": 2,
