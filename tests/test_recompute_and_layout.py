@@ -246,6 +246,19 @@ def test_flash_metadata_survives_layer_and_checkpoint_reuse(tiny_config, monkeyp
     actual = model(data)
     signal = torch.randn_like(actual)
     actual.backward(signal)
+    if mode == "groups":
+        # Check the forward pass against the full dense mask independently.
+        with torch.no_grad():
+            torch.testing.assert_close(actual, reference(data), rtol=.02, atol=.02)
+
+        # Shared K/V gradients round to BF16 once per attention call, before
+        # accumulation. Split only the queries at the fixture's known boundaries
+        # to reproduce those casts. Keep all keys and the independent dense mask.
+        def grouped_reference(q, k, v, mask):
+            ranges = ((0, 1), (1, 3), (3, 4), (4, 6), (6, 7), (7, 9))
+            return torch.cat([_masked_attention(q[:, a:b], k, v, mask[..., a:b, :])
+                              for a, b in ranges], dim=1)
+        monkeypatch.setattr("causal_tuner.kernels.reference._masked_attention", grouped_reference)
     expected = reference(data)
     expected.backward(signal)
     assert len(prepared) == 1 and prepared[0].mode == mode
