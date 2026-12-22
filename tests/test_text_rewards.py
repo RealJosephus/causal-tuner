@@ -26,6 +26,20 @@ def test_invalid_text_targets(rule, target):
         validate_target(rule, target)
 
 
+@pytest.mark.parametrize("rule", ["answer_groups", "substring_match"])
+def test_score_uses_the_entire_long_response(rule):
+    target = {"groups": [["Paris"], ["Rome"]]}
+    if rule == "substring_match":
+        target["count"] = 2
+    validate_target(rule, target)
+    prefix = "背景。" * 2000
+    assert verify(rule, target, prefix + " Paris and Rome.")
+    assert score(rule, target, prefix + " Paris.") == .5
+    assert score(rule, target, prefix + " Lyon.") == 0
+    assert score(rule, target, " " * 5000) == 0
+    assert score(rule, target, None) == 0
+
+
 def test_numbered_questions_and_free_prose():
     t = {"groups": [["林月"], ["青禾图书馆馆长", "图书馆馆长"]], "numbered": True}
     validate_target("answer_groups", t)

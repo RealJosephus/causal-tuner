@@ -175,9 +175,11 @@ def substring_match(target, text):
 
 def score(verifier, target, response, *, complete=True, prompt=None):
     """Return a bounded reward for a decoded response."""
-    if not isinstance(response, str) or len(response) > 4096 or not response.strip():
+    if not isinstance(response, str):
         return 0.
     text = response.strip().replace("\r\n", "\n").replace("\r", "\n")
+    if not text:
+        return 0.
     if verifier == "substring_match":
         return substring_match(target, text)
     if verifier == "answer_groups":
